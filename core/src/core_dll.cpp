@@ -2440,9 +2440,13 @@ std::string offer_timecycle_vars(const vise::core::TimecycleVarsHook& hook,
         return "they faulted earlier in this game and stay off until it restarts";
     if (!vise::core::resolve_timecycle_vars(hook, image_base, image_size, state.native.game))
         return "an address lies outside the game";
+    if (hook.update == 0u || hook.update_move_len == 0u || hook.update_move_len > image_size ||
+        hook.update > image_size - hook.update_move_len) {
+        state.native.game = {};
+        return "its update address is not executable game code";
+    }
     void* const update = reinterpret_cast<void*>(static_cast<uintptr_t>(image_base + hook.update));
-    if (hook.update == 0u || hook.update >= image_size ||
-        !is_exec_in_image_bounds(reinterpret_cast<uintptr_t>(update), image_base, image_size)) {
+    if (!is_exec_in_image_bounds(reinterpret_cast<uintptr_t>(update), image_base, image_size)) {
         state.native.game = {};
         return "its update address is not executable game code";
     }
@@ -3507,6 +3511,10 @@ private:
                                            " and " + vise::core::timecycle_var_get_native_name +
                                            " ready (found by the profile's code patterns)");
                 } else {
+                    if (!timecycle_hook_state->hook.installed()) {
+                        delete timecycle_hook_state;
+                        timecycle_hook_state = nullptr;
+                    }
                     log(VISE_LOG_WARN, std::string(vise::core::timecycle_var_set_native_name) +
                                            " and the other timecycle natives not offered: " +
                                            refused);

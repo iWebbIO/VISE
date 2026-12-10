@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -515,6 +516,201 @@ bool test_from_located()
     return true;
 }
 
+
+bool test_apply_stops_when_disabled_or_latched()
+{
+    reset_fake();
+    TimecycleVarsNative native;
+    make_native(native);
+    game_frame(0.3f, 1.0f);
+
+    uint64_t ok = 0u;
+    CHECK(set(native, kVignette, 0.0f, ok) == VISE_OK && ok == 1u);
+    apply_timecycle_overrides(native);
+    CHECK(g_fake.frame[3] == 0.0f);
+    CHECK(native.frames.load() == 1u);
+
+    // Once disabled, the frame hook must stop overwriting the game's frame array.
+    native.disabled.store(true, std::memory_order_release);
+    game_frame(0.45f, 1.0f);
+    apply_timecycle_overrides(native);
+    CHECK(g_fake.frame[3] == 0.45f);
+    CHECK(native.frames.load() == 1u);
+
+    // Same for the process-wide fault latch (portable across all platforms).
+    reset_fake();
+    std::atomic<bool> latch{false};
+    TimecycleVarsNative latched;
+    make_native(latched);
+    latched.fault_latch = &latch;
+    game_frame(0.25f, 0.9f);
+    CHECK(set(latched, kVignette, 0.0f, ok) == VISE_OK && ok == 1u);
+    apply_timecycle_overrides(latched);
+    CHECK(g_fake.frame[3] == 0.0f);
+    CHECK(latched.frames.load() == 1u);
+
+    latch.store(true, std::memory_order_release);
+    game_frame(0.6f, 0.9f);
+    apply_timecycle_overrides(latched);
+    CHECK(g_fake.frame[3] == 0.6f);
+    CHECK(latched.frames.load() == 1u);
+
+    float seen = 0.0f;
+    CHECK(set(latched, kVignette, 0.1f, ok) == VISE_ERR_UNAVAILABLE);
+    CHECK(clear(latched, kVignette, ok) == VISE_ERR_UNAVAILABLE);
+    CHECK(get(latched, kVignette, seen) == VISE_ERR_UNAVAILABLE);
+    return true;
+}
+
+bool test_resolve_hardening()
+{
+    TimecycleVarsHook hook{};
+    hook.update = 0x100u;
+    hook.frame = 0x800u;
+    hook.names = 0x900u;
+    hook.name_count = 0x908u;
+
+    TimecycleVarsGame untouched{};
+    // Null image_base and uint64_t wraparound must be rejected.
+    CHECK(!resolve_timecycle_vars(hook, 0u, 0x1000u, untouched));
+    CHECK(!resolve_timecycle_vars(hook, std::numeric_limits<uint64_t>::max() - 0x100u, 0x1000u,
+                                  untouched));
+    // Tiny image_size (< sizeof(void*)) must not underflow size subtractions.
+    for (uint32_t tiny : {0u, 1u, 2u, 4u, 7u}) {
+        TimecycleVarsHook small_hook{};
+        small_hook.update = 1u;
+        small_hook.frame = 4u;
+        small_hook.names = 1u;
+        small_hook.name_count = 1u;
+        CHECK(!resolve_timecycle_vars(small_hook, 0x140000000ull, tiny, untouched));
+    }
+    // Frame with fewer than sizeof(float) bytes remaining (zero capacity) must be rejected.
+    {
+        TimecycleVarsHook zero_cap = hook;
+        zero_cap.frame = 0x1000u;
+        CHECK(!resolve_timecycle_vars(zero_cap, 0x140000000ull, 0x1002u, untouched));
+    }
+    // Misaligned image_base makes image_base + hook.frame misaligned even when hook.frame is 4B-aligned.
+    CHECK(!resolve_timecycle_vars(hook, 0x140000002ull, 0x1000u, untouched));
+    CHECK(untouched.frame == nullptr);
+
+    // Exact upper boundaries must succeed with frame_capacity == 1.
+    TimecycleVarsHook exact{};
+    exact.update = 0x100u;
+    exact.frame = 0x1000u - static_cast<uint32_t>(sizeof(float));
+    exact.names = 0x1000u - static_cast<uint32_t>(sizeof(void*));
+    exact.name_count = 0x1000u - static_cast<uint32_t>(sizeof(uint16_t));
+    TimecycleVarsGame resolved{};
+    CHECK(resolve_timecycle_vars(exact, 0x140000000ull, 0x1000u, resolved));
+    CHECK(resolved.frame_capacity == 1u);
+    return true;
+}
+
+bool test_from_located_zero_rva_rejected()
+{
+    TimecycleVarsHook profile{};
+    profile.update_move_len = 6u;
+    LocatorStep update{};
+    update.name = "update";
+    update.scan = "41 57 41 56 41 54 56 57";
+    profile.locate.push_back(update);
+
+    for (std::size_t zero_idx = 0u; zero_idx < 4u; ++zero_idx) {
+        LocatorResult located{};
+        located.ok = true;
+        located.found.push_back({"update", zero_idx == 0u ? 0u : 0x100u});
+        located.found.push_back({"frame", zero_idx == 1u ? 0u : 0x800u});
+        located.found.push_back({"names", zero_idx == 2u ? 0u : 0x900u});
+        located.found.push_back({"name_count", zero_idx == 3u ? 0u : 0x908u});
+
+        TimecycleVarsHook untouched{};
+        CHECK(!timecycle_vars_from_located(located, profile, untouched));
+        CHECK(untouched.update == 0u);
+        CHECK(untouched.update_prologue.empty());
+    }
+    return true;
+}
+
+bool test_slot_index_bit31_boundary()
+{
+    reset_fake();
+    constexpr uint32_t kBit31 = 0x61111111u;
+    constexpr uint32_t kMaxU32 = 0x62222222u;
+    g_fake.names[0] = {kBit31, 0x7FFFFFFFu};
+    g_fake.names[1] = {kMaxU32, 0xFFFFFFFFu};
+    g_fake.count = 2u;
+
+    TimecycleVarsNative native;
+    make_native(native);
+    // Artificially huge frame_capacity to ensure bit-31 packing guard triggers independently.
+    native.game.frame_capacity = 0xFFFFFFFFu;
+
+    uint64_t ok = 9u;
+    float seen = 0.0f;
+    CHECK(set(native, kBit31, 1.0f, ok) == VISE_OK && ok == 0u);
+    CHECK(set(native, kMaxU32, 1.0f, ok) == VISE_OK && ok == 0u);
+    CHECK(get(native, kBit31, seen) == VISE_OK && std::isnan(seen));
+    CHECK(native.used.load() == 0u);
+
+    // A corrupted slot whose low 31 bits are 0 (releasing_bit alone) must be ignored safely.
+    native.slots[0].store(1ull << 31u, std::memory_order_release);
+    native.used.store(1u, std::memory_order_release);
+    apply_timecycle_overrides(native);
+    CHECK(native.frames.load() == 0u);
+    return true;
+}
+
+bool test_concurrent_set_clear_get_and_apply()
+{
+    reset_fake();
+    TimecycleVarsNative native;
+    make_native(native);
+
+    std::atomic<bool> stop{false};
+    std::thread frame_thread([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            apply_timecycle_overrides(native);
+            std::this_thread::yield();
+        }
+    });
+
+    constexpr uint32_t kVars = 12u;
+    for (int round = 0; round < 300; ++round) {
+        for (uint32_t i = 0u; i < kVars; ++i) {
+            const uint32_t hash = 0x50000000u + 3u + i;
+            uint64_t ok = 0u;
+            float seen = 0.0f;
+            CHECK(set(native, hash, static_cast<float>(round) * 0.25f, ok) == VISE_OK);
+            CHECK(ok == 1u);
+            CHECK(get(native, hash, seen) == VISE_OK);
+            CHECK(std::isfinite(seen));
+            if (((round + static_cast<int>(i)) & 1) == 0) {
+                CHECK(clear(native, hash, ok) == VISE_OK);
+                CHECK(ok == 1u);
+                // Re-set half of cleared slots immediately to exercise releasing->active CAS.
+                if ((i & 1u) == 0u) {
+                    CHECK(set(native, hash, 42.0f, ok) == VISE_OK);
+                    CHECK(ok == 1u);
+                }
+            }
+        }
+    }
+
+    stop.store(true, std::memory_order_release);
+    frame_thread.join();
+
+    // Clear all variables and run one final frame; every slot must drain cleanly to 0.
+    for (uint32_t i = 0u; i < kVars; ++i) {
+        uint64_t ok = 0u;
+        CHECK(clear(native, 0x50000000u + 3u + i, ok) == VISE_OK);
+    }
+    apply_timecycle_overrides(native);
+    CHECK(native.used.load(std::memory_order_acquire) == 0u);
+    for (const auto& slot : native.slots)
+        CHECK(slot.load(std::memory_order_acquire) == 0u);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -539,6 +735,11 @@ int main()
         {"fault_latch_outlives_a_restart", test_fault_latch_outlives_a_restart},
         {"resolve", test_resolve},
         {"from_located", test_from_located},
+        {"apply_stops_when_disabled_or_latched", test_apply_stops_when_disabled_or_latched},
+        {"resolve_hardening", test_resolve_hardening},
+        {"from_located_zero_rva_rejected", test_from_located_zero_rva_rejected},
+        {"slot_index_bit31_boundary", test_slot_index_bit31_boundary},
+        {"concurrent_set_clear_get_and_apply", test_concurrent_set_clear_get_and_apply},
     };
     int failed = 0;
     for (const auto& test : tests) {

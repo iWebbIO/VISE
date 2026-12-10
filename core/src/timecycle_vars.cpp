@@ -12,6 +12,10 @@ namespace vise::core {
 namespace {
 
 constexpr uint32_t no_index = 0xFFFFFFFFu;
+// Maximum variable index representable in the low 31 bits of a packed slot
+// (index + 1 must stay in [1, 0x7FFFFFFF] so bit 31 remains releasing_bit
+// and 0 remains empty).
+constexpr uint32_t max_slot_index = 0x7FFFFFFEu;
 // Set in a slot whose override was cleared: the slot stays until the frame
 // hook has saved the game's own value of the next frame (see slots).
 constexpr uint64_t releasing_bit = 1ull << 31u;
@@ -55,7 +59,8 @@ void find_thunk(void* user)
         return;
     for (uint32_t i = 0u; i < count; ++i) {
         if (names[i].hash == call.hash) {
-            if (names[i].index < call.game->frame_capacity)
+            if (names[i].index < call.game->frame_capacity &&
+                names[i].index <= max_slot_index)
                 call.index = names[i].index;
             return;
         }
@@ -114,7 +119,7 @@ bool timecycle_vars_from_located(const LocatorResult& located, const TimecycleVa
     };
     for (const auto& [name, field] : fields) {
         const auto rva = located.rva(name);
-        if (!rva.has_value())
+        if (!rva.has_value() || *rva == 0u)
             return false;
         *field = *rva;
     }
@@ -143,7 +148,12 @@ bool timecycle_vars_from_located(const LocatorResult& located, const TimecycleVa
 bool resolve_timecycle_vars(const TimecycleVarsHook& hook, uint64_t image_base,
                             uint32_t image_size, TimecycleVarsGame& out) noexcept
 {
-    if (hook.frame == 0u || hook.frame >= image_size || (hook.frame & 3u) != 0u)
+    static_assert(sizeof(void*) >= sizeof(float) && sizeof(float) >= sizeof(uint16_t));
+    if (image_base == 0u || image_size < sizeof(void*) ||
+        image_base > std::numeric_limits<uint64_t>::max() - image_size)
+        return false;
+    if (hook.frame == 0u || hook.frame > image_size - sizeof(float) ||
+        ((image_base + hook.frame) & 3u) != 0u)
         return false;
     if (hook.names == 0u || hook.names > image_size - sizeof(void*))
         return false;
@@ -272,13 +282,16 @@ vise_status_t timecycle_var_get_native(void* user, NativeCallContext& ctx) noexc
 
 void apply_timecycle_overrides(TimecycleVarsNative& native) noexcept
 {
+    if (native.disabled.load(std::memory_order_acquire) ||
+        (native.fault_latch && native.fault_latch->load(std::memory_order_acquire)))
+        return;
     if (native.used.load(std::memory_order_acquire) == 0u || native.game.frame == nullptr)
         return;
     auto* const cells = reinterpret_cast<volatile uint32_t*>(native.game.frame);
     bool wrote = false;
     for (std::size_t i = 0u; i < native.slots.size(); ++i) {
         uint64_t held = native.slots[i].load(std::memory_order_acquire);
-        if (held == 0u)
+        if (held == 0u || (static_cast<uint32_t>(held) & 0x7FFFFFFFu) == 0u)
             continue;
         const uint32_t index = slot_index(held);
         if (index >= native.game.frame_capacity)
@@ -291,7 +304,8 @@ void apply_timecycle_overrides(TimecycleVarsNative& native) noexcept
                 native.used.fetch_sub(1u, std::memory_order_acq_rel);
                 continue;
             }
-            if (held == 0u || is_releasing(held) || slot_index(held) != index)
+            if (held == 0u || is_releasing(held) ||
+                (static_cast<uint32_t>(held) & 0x7FFFFFFFu) == 0u || slot_index(held) != index)
                 continue;
         }
         cells[index] = static_cast<uint32_t>(held >> 32u);
