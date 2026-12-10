@@ -793,8 +793,9 @@ bool test_reject_invalid_profiles()
         "capabilities": []
     })json").error == ProfileError::invalid_field);
 
-    // Bad coff_timestamp (missing prefix, non-hex, uppercase prefix, 32-bit overflow).
-    for (std::string_view bad_ts : {"6AF783D4", "0X6AF783D4", "0x", "0xZZZZ", "0x100000000"}) {
+    // Bad coff_timestamp (missing prefix, non-hex, uppercase prefix, 32-bit overflow, overlong zero-padded).
+    for (std::string_view bad_ts : {"6AF783D4", "0X6AF783D4", "0x", "0xZZZZ", "0x100000000",
+                                    "0x000000001", "0x0000000000000001"}) {
         const std::string doc =
             "{\"schema\":\"vise.profile.v1\",\"build\":\"1.0.2.1\",\"executable\":\"game.exe\","
             "\"sha256\":\"e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993\","

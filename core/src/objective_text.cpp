@@ -1,6 +1,7 @@
 #include <vise/objective_text.hpp>
 
 #include <cstring>
+#include <limits>
 #include <string_view>
 #include <utility>
 
@@ -137,7 +138,8 @@ bool is_set_up(const ObjectiveTextNative* native) noexcept
     if (!native || !native->thread_ready)
         return false;
     const ObjectiveTextGame& game = native->game;
-    return game.lock && game.unlock && game.manager && game.set_text && game.print && game.clear;
+    return game.native_lock && game.lock && game.unlock && game.manager && game.set_text &&
+           game.print && game.clear;
 }
 
 } // namespace
@@ -145,6 +147,10 @@ bool is_set_up(const ObjectiveTextNative* native) noexcept
 bool resolve_objective_text(const ObjectiveTextHook& hook, uint64_t image_base,
                             uint32_t image_size, ObjectiveTextGame& out) noexcept
 {
+    if (image_base == 0u || image_size == 0u ||
+        image_base > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(image_size)) {
+        return false;
+    }
     for (const uint32_t rva : {hook.native_lock, hook.lock, hook.unlock, hook.manager,
                                hook.set_text, hook.print, hook.clear}) {
         if (rva == 0u || rva >= image_size)
@@ -185,6 +191,8 @@ vise_status_t objective_show_native(void* user, NativeCallContext& ctx) noexcept
         return VISE_ERR_UNAVAILABLE;
 
     std::lock_guard guard(native->mutex);
+    if (native->disabled.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
     ShowCall call{&native->game, native->shown != 0u ? native->words.data() : nullptr,
                   words.bytes.data(), ms, false};
     const vise_status_t status = run_locked(*native, show_thunk, &call, "show",
@@ -213,12 +221,14 @@ vise_status_t objective_clear_native(void* user, NativeCallContext& ctx) noexcep
     if (ctx.arg_count != objective_clear_native_args)
         return VISE_ERR_INVALID_ARG;
 
-    const auto id = static_cast<uint32_t>(ctx.arg_u64(0));
+    const uint64_t id = ctx.arg_u64(0);
     if (!native->thread_ready())
         return VISE_ERR_UNAVAILABLE;
 
     std::lock_guard guard(native->mutex);
-    if (id == 0u || id != native->shown) {
+    if (native->disabled.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
+    if (id == 0u || id != static_cast<uint64_t>(native->shown)) {
         ctx.set_return_u64(0u);
         return VISE_OK;
     }

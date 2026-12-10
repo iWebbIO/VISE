@@ -390,6 +390,44 @@ bool test_resolve()
     hook.manager = 0u;
     CHECK(!resolve_objective_text(hook, 0x140000000ull, 0x1000u, untouched));
     CHECK(untouched.manager == nullptr);
+
+    // Reject null image_base, zero image_size, and 64-bit address wraparound.
+    hook.manager = 0x400u;
+    CHECK(!resolve_objective_text(hook, 0ull, 0x1000u, untouched));
+    CHECK(!resolve_objective_text(hook, 0x140000000ull, 0u, untouched));
+    CHECK(!resolve_objective_text(hook, UINT64_MAX - 0x500ull, 0x1000u, untouched));
+    CHECK(untouched.manager == nullptr);
+    return true;
+}
+
+bool test_null_lock_and_64bit_clear_id_rejected()
+{
+    reset_fake();
+    ObjectiveTextNative missing_lock;
+    make_native(missing_lock);
+    missing_lock.game.native_lock = nullptr;
+    CHECK(show(missing_lock, "x", 0).status == VISE_ERR_INTERNAL);
+    CHECK(clear(missing_lock, 1u).status == VISE_ERR_INTERNAL);
+    CHECK(g_fake.calls.empty());
+
+    reset_fake();
+    ObjectiveTextNative native;
+    make_native(native);
+    const Result ours = show(native, "Keep active", 0);
+    CHECK(ours.status == VISE_OK && ours.value != 0u);
+
+    // Upper 32 bits set must not truncate and clear the active objective.
+    g_fake.calls.clear();
+    const uint64_t bogus_wide_id = (uint64_t{1u} << 32u) | ours.value;
+    const Result ignored = clear(native, bogus_wide_id);
+    CHECK(ignored.status == VISE_OK && ignored.value == 0u);
+    CHECK(g_fake.calls.empty());
+    CHECK(slot() == "Keep active");
+
+    // Exact ID still clears cleanly.
+    const Result cleared = clear(native, ours.value);
+    CHECK(cleared.status == VISE_OK && cleared.value == 1u);
+    CHECK(slot().empty());
     return true;
 }
 
@@ -414,6 +452,7 @@ int main()
         {"not_set_up", test_not_set_up},
         {"fault_unlocks_and_disables", test_fault_unlocks_and_disables},
         {"resolve", test_resolve},
+        {"null_lock_and_64bit_clear_id_rejected", test_null_lock_and_64bit_clear_id_rejected},
     };
     int failed = 0;
     for (const auto& test : tests) {

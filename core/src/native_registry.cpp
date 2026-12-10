@@ -581,17 +581,30 @@ vise_status_t NativeRegistry::register_native(uint64_t hash, NativeHandler handl
 
     std::size_t slot_index = 0;
     bool reused_slot = false;
+    bool appended_slot = false;
     if (!free_slots_.empty()) {
         slot_index = free_slots_.back();
         reused_slot = true;
     } else {
+        free_slots_.reserve(descriptors_.size() + 1u);
         slot_index = descriptors_.size();
         descriptors_.emplace_back();
+        appended_slot = true;
     }
 
-    hash_index_.emplace(hash, slot_index);
-    if (!desc.name.empty() && name_index_.find(desc.name) == name_index_.end())
-        name_index_.emplace(desc.name, hash);
+    bool inserted_hash = false;
+    try {
+        hash_index_.emplace(hash, slot_index);
+        inserted_hash = true;
+        if (!desc.name.empty() && name_index_.find(desc.name) == name_index_.end())
+            name_index_.emplace(desc.name, hash);
+    } catch (...) {
+        if (inserted_hash)
+            hash_index_.erase(hash);
+        if (appended_slot)
+            descriptors_.pop_back();
+        throw;
+    }
 
     if (reused_slot)
         free_slots_.pop_back();
@@ -620,19 +633,36 @@ vise_status_t NativeRegistry::register_interface_method(InterfaceMethodKey key,
 
     std::size_t slot_index = 0;
     bool reused_slot = false;
+    bool appended_slot = false;
     if (!free_slots_.empty()) {
         slot_index = free_slots_.back();
         reused_slot = true;
     } else {
+        free_slots_.reserve(descriptors_.size() + 1u);
         slot_index = descriptors_.size();
         descriptors_.emplace_back();
+        appended_slot = true;
     }
 
-    interface_index_.emplace(key, slot_index);
-    if (alias_hash != 0) {
-        hash_index_.emplace(alias_hash, slot_index);
-        if (!desc.name.empty() && name_index_.find(desc.name) == name_index_.end())
-            name_index_.emplace(desc.name, alias_hash);
+    bool inserted_interface = false;
+    bool inserted_hash = false;
+    try {
+        interface_index_.emplace(key, slot_index);
+        inserted_interface = true;
+        if (alias_hash != 0) {
+            hash_index_.emplace(alias_hash, slot_index);
+            inserted_hash = true;
+            if (!desc.name.empty() && name_index_.find(desc.name) == name_index_.end())
+                name_index_.emplace(desc.name, alias_hash);
+        }
+    } catch (...) {
+        if (inserted_hash)
+            hash_index_.erase(alias_hash);
+        if (inserted_interface)
+            interface_index_.erase(key);
+        if (appended_slot)
+            descriptors_.pop_back();
+        throw;
     }
 
     if (reused_slot)
@@ -658,8 +688,8 @@ void NativeRegistry::remove_entry(std::size_t slot_index)
         interface_index_.erase(*removed_interface);
 
     slot.reset();
-    free_slots_.push_back(slot_index);
     --active_count_;
+    free_slots_.push_back(slot_index);
 
     if (removed_hash != 0 && !removed_name.empty()) {
         const auto name_it = name_index_.find(removed_name);

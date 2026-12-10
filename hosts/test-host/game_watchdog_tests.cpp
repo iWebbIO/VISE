@@ -5,7 +5,9 @@
 #include "profile_fixture_config.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -78,6 +80,37 @@ bool test_profile_pattern_finds_the_flag()
     return true;
 }
 
+bool test_stop_preserves_concurrent_upper_bits()
+{
+    std::uint8_t flag = 0x20u;
+    std::atomic<bool> start{false};
+
+    std::thread updater([&]() {
+        while (!start.load(std::memory_order_acquire)) {
+        }
+        std::atomic_ref<std::uint8_t> atomic_flag(flag);
+        for (int i = 0; i < 4000; ++i) {
+            atomic_flag.fetch_or(std::uint8_t{0x40u}, std::memory_order_acq_rel);
+            atomic_flag.fetch_and(std::uint8_t{0xBFu}, std::memory_order_acq_rel);
+        }
+        atomic_flag.fetch_or(std::uint8_t{0x80u}, std::memory_order_acq_rel);
+    });
+
+    start.store(true, std::memory_order_release);
+    for (int i = 0; i < 4000; ++i) {
+        CHECK(vise::core::stop_game_watchdog(&flag));
+    }
+    updater.join();
+
+    // Bit 0 (set by stop_game_watchdog), bit 5 (initial), and bit 7 (final
+    // concurrent update) must all remain set with no lost updates.
+    CHECK((flag & 0x01u) == 0x01u);
+    CHECK((flag & 0x20u) == 0x20u);
+    CHECK((flag & 0x80u) == 0x80u);
+    CHECK((flag & 0x40u) == 0x00u);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -89,6 +122,7 @@ int main()
     const Test tests[] = {
         {"stop_sets_only_bit_zero", &test_stop_sets_only_bit_zero},
         {"profile_pattern_finds_the_flag", &test_profile_pattern_finds_the_flag},
+        {"stop_preserves_concurrent_upper_bits", &test_stop_preserves_concurrent_upper_bits},
     };
     int failed = 0;
     for (const auto& test : tests) {

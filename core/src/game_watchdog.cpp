@@ -2,16 +2,18 @@
 
 #include <vise/fault_guard.hpp>
 
+#include <atomic>
+
 namespace vise::core {
 
 namespace {
 
 void set_quit_bit_thunk(void* user)
 {
-    // The game only ever reads this byte or sets the same bit, so a plain
-    // read-modify-write loses nothing; volatile keeps the write.
-    auto* flag = static_cast<volatile std::uint8_t*>(user);
-    *flag = static_cast<std::uint8_t>(*flag | 1u);
+    // Atomic read-modify-write preserves concurrent updates to bits 1..7 and
+    // publishes bit 0 cleanly to the watchdog thread.
+    auto* flag = static_cast<std::uint8_t*>(user);
+    std::atomic_ref<std::uint8_t>(*flag).fetch_or(std::uint8_t{1u}, std::memory_order_acq_rel);
 }
 
 } // namespace

@@ -534,7 +534,7 @@ bool parse_positive_u32(std::string_view raw, uint32_t& out) noexcept
 
 bool parse_hex_timestamp_u32(std::string_view raw, uint32_t& out) noexcept
 {
-    if (raw.size() < 3u || raw[0] != '0' || raw[1] != 'x')
+    if (raw.size() < 3u || raw.size() > 10u || raw[0] != '0' || raw[1] != 'x')
         return false;
     uint64_t value = 0;
     for (std::size_t i = 2u; i < raw.size(); ++i) {

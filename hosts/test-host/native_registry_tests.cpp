@@ -273,6 +273,22 @@ bool test_native_registry()
     CHECK(registry.count() == 3u);
     CHECK(registry.find_hash_by_name("Rebound") == scale_alias);
 
+    // Duplicate names across hash and interface entries rebind cleanly on unregister.
+    constexpr uint64_t dup_name_hash_1 = 0x1111222233334444ull;
+    constexpr uint64_t dup_name_hash_2 = 0x5555666677778888ull;
+    constexpr InterfaceMethodKey dup_name_key{0x9999u, 2u};
+    CHECK(registry.register_native(dup_name_hash_1, add_i32_handler, nullptr, "SHARED::NAME") ==
+          VISE_OK);
+    CHECK(registry.register_interface_method(dup_name_key, scale_f32_handler, nullptr,
+                                             dup_name_hash_2, "SHARED::NAME") == VISE_OK);
+    CHECK(registry.find_hash_by_name("SHARED::NAME") == dup_name_hash_1);
+    CHECK(registry.unregister_native(dup_name_hash_1) == VISE_OK);
+    CHECK(registry.find_hash_by_name("SHARED::NAME") == dup_name_hash_2);
+    CHECK(registry.unregister_interface_method(dup_name_key) == VISE_OK);
+    CHECK(!registry.find_hash_by_name("SHARED::NAME").has_value());
+    CHECK(!registry.contains(dup_name_hash_2));
+    CHECK(!registry.contains_interface(dup_name_key));
+
     // Clear removes all entries.
     registry.clear();
     CHECK(registry.count() == 0u);
