@@ -102,10 +102,13 @@ bool frames_fit(std::span<const std::uint8_t> packet, std::uint32_t& frames) noe
         if ((count & 0x40u) != 0u) {
             std::uint8_t byte = 255u;
             while (byte == 255u) {
-                if (at >= size)
+                if (at >= size || padding >= size - at)
                     return false;
                 byte = packet[at++];
-                padding += byte == 255u ? 254u : byte;
+                const std::size_t add = byte == 255u ? 254u : byte;
+                if (add > size - at - padding)
+                    return false;
+                padding += add;
             }
         }
         if (padding > size - at)
@@ -128,9 +131,43 @@ bool frames_fit(std::span<const std::uint8_t> packet, std::uint32_t& frames) noe
     }
 }
 
+constexpr std::size_t max_opus_head_bytes = 255u;
+constexpr std::uint8_t page_flag_mask = page_continued | page_first | page_last;
+
 bool starts_with(const std::vector<std::uint8_t>& packet, const char* magic) noexcept
 {
     return packet.size() >= 8u && std::memcmp(packet.data(), magic, 8u) == 0;
+}
+
+// RFC 7845, section 5.2: "OpusTags", u32 vendor length + vendor string,
+// u32 comment count + (u32 length + comment bytes) per entry. Trailing
+// padding after the comment list is permitted (section 5.2.1).
+bool valid_opus_tags(std::span<const std::uint8_t> packet) noexcept
+{
+    if (packet.size() < 16u || std::memcmp(packet.data(), "OpusTags", 8u) != 0)
+        return false;
+    std::size_t at = 8u;
+    const std::uint32_t vendor_length = read_u32(packet.data() + at);
+    at += 4u;
+    if (vendor_length > packet.size() - at)
+        return false;
+    at += vendor_length;
+    if (packet.size() - at < 4u)
+        return false;
+    const std::uint32_t comment_count = read_u32(packet.data() + at);
+    at += 4u;
+    if (comment_count > (packet.size() - at) / 4u)
+        return false;
+    for (std::uint32_t i = 0; i < comment_count; ++i) {
+        if (packet.size() - at < 4u)
+            return false;
+        const std::uint32_t comment_length = read_u32(packet.data() + at);
+        at += 4u;
+        if (comment_length > packet.size() - at)
+            return false;
+        at += comment_length;
+    }
+    return true;
 }
 
 std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
@@ -149,6 +186,7 @@ std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
     std::uint64_t held = 0;   // 48 kHz samples in the sound packets, pre-skip included
     std::uint64_t origin = 0; // where the stream's first sample stands; not zero in a stream cut from a longer one
     bool origin_known = false;
+    bool has_audio_granule = false;
     bool open = false;        // the packet being read goes on in the next page
     bool ended = false;
 
@@ -159,6 +197,8 @@ std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
         if (std::memcmp(header, "OggS", 4u) != 0 || header[4] != 0u)
             return std::nullopt;
         const std::uint8_t flags = header[5];
+        if ((flags & ~page_flag_mask) != 0u)
+            return std::nullopt;
         const std::size_t segments = header[26];
         if (file.size() - at - page_header_bytes < segments)
             return std::nullopt;
@@ -188,7 +228,14 @@ std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
         if (((flags & page_continued) != 0u) != open)
             return std::nullopt;
 
+        // RFC 7845, section 3: the comment header begins immediately on the second page.
+        if (page_index == 1u && segments == 0u)
+            return std::nullopt;
+
+        const std::size_t page_start_packet = packet_index;
         const std::uint8_t* data = header + page_header_bytes + segments;
+        bool head_ended = false;
+        bool tags_ended = false;
         bool sound_ended = false; // a sound packet ends on this page
         for (std::size_t i = 0; i < segments; ++i) {
             const std::uint8_t length = header[page_header_bytes + i];
@@ -200,7 +247,10 @@ std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
 
             if (packet_index == 0u) {
                 // OpusHead: magic, version, channels, pre-skip, input rate, gain, mapping family.
-                if (packet.size() < 19u || !starts_with(packet, "OpusHead") || (packet[8] & 0xF0u) != 0u)
+                // RFC 7845, section 5.1: major version 0 (minor 1..15); version 1 mapping family 0
+                // is exactly 19 bytes, and minor extensions stay bounded.
+                if (packet.size() < 19u || packet.size() > max_opus_head_bytes ||
+                    !starts_with(packet, "OpusHead") || packet[8] == 0u || (packet[8] & 0xF0u) != 0u)
                     return std::nullopt;
                 stream.channels = packet[9];
                 stream.pre_skip = static_cast<std::uint16_t>(packet[10] | (packet[11] << 8));
@@ -209,9 +259,19 @@ std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
                 // Mapping family 0 is plain mono or stereo, the only kind played here.
                 if (packet[18] != 0u || stream.channels < 1u || stream.channels > 2u)
                     return std::nullopt;
+                if (packet[8] == 1u && packet.size() != 19u)
+                    return std::nullopt;
                 stream.head = packet;
+                head_ended = true;
+                // RFC 7845, section 3: OpusHead must be the sole packet on the BOS page.
+                if (page_index != 0u || i + 1u != segments)
+                    return std::nullopt;
             } else if (packet_index == 1u) {
-                if (!starts_with(packet, "OpusTags"))
+                if (!valid_opus_tags(packet))
+                    return std::nullopt;
+                tags_ended = true;
+                // RFC 7845, section 3: OpusTags must complete on a page with no audio packets.
+                if (i + 1u != segments)
                     return std::nullopt;
             } else {
                 const std::uint32_t samples = opus_packet_samples(packet);
@@ -231,13 +291,32 @@ std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
         }
 
         const bool last = (flags & page_last) != 0u;
-        // A page says where the sound stands after the last packet that ends on it;
-        // only a page no packet ends on carries -1 here.
         const std::uint64_t page_granule = read_u64(header + 6);
-        if (page_granule == std::numeric_limits<std::uint64_t>::max()) {
+        constexpr std::uint64_t no_granule = std::numeric_limits<std::uint64_t>::max();
+        if (page_index == 0u) {
+            if (!head_ended || open || last || page_granule != 0u)
+                return std::nullopt;
+        } else if (page_start_packet == 1u) {
+            if (last)
+                return std::nullopt;
+            if (tags_ended) {
+                if (open || page_granule != 0u)
+                    return std::nullopt;
+            } else if (!open || page_granule != no_granule) {
+                return std::nullopt;
+            }
+        } else if (page_granule == no_granule) {
+            // A page says where the sound stands after the last packet that ends on it;
+            // only a page no packet ends on carries -1 here.
             if (sound_ended)
                 return std::nullopt;
         } else {
+            // A continuation page where no packet finishes must carry -1 (RFC 3533, section 6).
+            if (!sound_ended && open)
+                return std::nullopt;
+            // Granule positions across audio pages must be non-decreasing (RFC 3533 / RFC 7845).
+            if (has_audio_granule && page_granule < granule)
+                return std::nullopt;
             // RFC 7845, section 4.5: the first page a sound packet ends on stands at more
             // than its packets hold when the stream was cut from a longer one. It stands
             // at less only when it is the last page too, which then ends a short sound.
@@ -248,6 +327,7 @@ std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
                 origin_known = true;
             }
             granule = page_granule;
+            has_audio_granule = true;
         }
         ended = last;
         at += page_bytes;
@@ -256,7 +336,8 @@ std::optional<OggOpusStream> parse(std::span<const std::uint8_t> file)
 
     // The file is the whole stream and nothing else: its last page is marked as
     // the last, and no byte follows it (a second stream would not be played).
-    if (!ended || at != file.size() || open || stream.sizes.empty() || held <= stream.pre_skip)
+    if (!ended || at != file.size() || open || stream.sizes.empty() || !origin_known || !has_audio_granule ||
+        held <= stream.pre_skip)
         return std::nullopt;
     // The last page says where the sound ends, counted from the stream's first
     // sample with the pre-skip in it; the packets cannot hold more than they hold.
@@ -368,24 +449,36 @@ struct Decoded {
     std::vector<std::int16_t> pcm;
     bool is_float = true;
 
-    void append(const BYTE* bytes, DWORD length)
+    bool append(const BYTE* bytes, DWORD length, std::size_t limit)
     {
+        if (length == 0u)
+            return true;
+        if (bytes == nullptr || pcm.size() > limit)
+            return false;
+        const std::size_t remaining = limit - pcm.size();
         if (is_float) {
             const std::size_t count = length / sizeof(float);
+            if (count > remaining)
+                return false;
             for (std::size_t i = 0; i < count; ++i) {
                 float value = 0.0f;
                 std::memcpy(&value, bytes + i * sizeof(float), sizeof(float));
+                if (!std::isfinite(value))
+                    value = 0.0f;
                 value = std::clamp(value, -1.0f, 1.0f);
                 pcm.push_back(static_cast<std::int16_t>(std::lround(value * 32767.0f)));
             }
         } else {
             const std::size_t count = length / sizeof(std::int16_t);
+            if (count > remaining)
+                return false;
             for (std::size_t i = 0; i < count; ++i) {
                 std::int16_t value = 0;
                 std::memcpy(&value, bytes + i * sizeof(std::int16_t), sizeof(std::int16_t));
                 pcm.push_back(value);
             }
         }
+        return true;
     }
 };
 
@@ -409,15 +502,16 @@ bool pull(IMFTransform* decoder, IMFSample* sample, IMFMediaBuffer* buffer, Deco
         DWORD length = 0;
         if (FAILED(buffer->Lock(&bytes, nullptr, &length)))
             return false;
+        bool ok = false;
         {
             // Unlocked also when the copy cannot get its memory.
             struct Unlock {
                 IMFMediaBuffer* locked;
                 ~Unlock() { locked->Unlock(); }
             } unlock{buffer};
-            out.append(bytes, length);
+            ok = out.append(bytes, length, limit);
         }
-        if (out.pcm.size() > limit)
+        if (!ok)
             return false;
     }
 }
@@ -644,6 +738,10 @@ std::optional<std::vector<std::uint8_t>> decode_ogg_opus_to_wav(std::span<const 
         if (!pcm)
             return std::nullopt;
 
+        constexpr std::size_t max_wav_samples =
+            (static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) - 44u) / sizeof(std::int16_t);
+        if (pcm->size() > max_wav_samples)
+            return std::nullopt;
         const std::uint32_t data_bytes = static_cast<std::uint32_t>(pcm->size() * sizeof(std::int16_t));
         const std::uint16_t block = static_cast<std::uint16_t>(stream->channels * sizeof(std::int16_t));
         std::vector<std::uint8_t> wav;

@@ -150,6 +150,22 @@ constexpr auto luau_examples_dir = u8R"vise(@PROJECT_SOURCE_DIR@/scripts/example
         )
         set_tests_properties(vise.offline.luau_ecosystem_${_eco_scenario} PROPERTIES TIMEOUT 15)
     endforeach()
+
+    add_executable(vise_luau_opus_audio_tests
+        tests/opus_audio_tests.cpp
+        src/opus_audio.cpp
+    )
+    target_compile_features(vise_luau_opus_audio_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_luau_opus_audio_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(vise_luau_opus_audio_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(
+        NAME vise.offline.luau_opus_audio_hardening
+        COMMAND vise_luau_opus_audio_tests
+    )
+    set_tests_properties(vise.offline.luau_opus_audio_hardening PROPERTIES TIMEOUT 15)
 endif()
 
 if(VISE_BUILD_LUAU_PLUGIN)
