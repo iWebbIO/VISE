@@ -212,6 +212,8 @@ def _summarize_patches(patches: list[dict[str, Any]]) -> dict[str, Any]:
 
 def partition_patches(catalog: dict[str, Any]) -> dict[PhaseSpec, list[dict[str, Any]]]:
     """Partition all catalog patches strictly by PhaseSpec.severities."""
+    if not isinstance(catalog, dict):
+        raise ValueError("Input catalog root JSON must be an object")
     if catalog.get("schema") != EXPECTED_INPUT_SCHEMA:
         raise ValueError(
             f"Unexpected input schema: expected {EXPECTED_INPUT_SCHEMA!r}, "
@@ -232,7 +234,9 @@ def partition_patches(catalog: dict[str, Any]) -> dict[PhaseSpec, list[dict[str,
     buckets: dict[PhaseSpec, list[dict[str, Any]]] = {spec: [] for spec in PHASE_SPECS}
     seen_hashes: set[str] = set()
 
-    for patch in patches:
+    for idx, patch in enumerate(patches):
+        if not isinstance(patch, dict) or "hash" not in patch or "severity" not in patch:
+            raise ValueError(f"Malformed patch record at index {idx}")
         h = patch["hash"]
         if h in seen_hashes:
             raise ValueError(f"Duplicate patch hash in input catalog: {h}")
@@ -521,9 +525,14 @@ def build_readme_markdown(
     return "\n".join(lines)
 
 
-def render_all_files(catalog: dict[str, Any]) -> dict[str, str]:
+def render_all_files(
+    catalog: dict[str, Any],
+    *,
+    buckets: dict[PhaseSpec, list[dict[str, Any]]] | None = None,
+) -> dict[str, str]:
     """Return mapping of filename -> UTF-8 text for all files under docs/ragetools-prs/."""
-    buckets = partition_patches(catalog)
+    if buckets is None:
+        buckets = partition_patches(catalog)
     rendered: dict[str, str] = {}
     phase_payloads: list[tuple[PhaseSpec, dict[str, Any]]] = []
 
@@ -594,11 +603,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    catalog = json.loads(args.input.read_text(encoding="utf-8"))
-    rendered = render_all_files(catalog)
-    ok, drifts = write_or_check(rendered, args.output_dir, check_only=args.check)
-
-    buckets = partition_patches(catalog)
+    try:
+        catalog = json.loads(args.input.read_text(encoding="utf-8"))
+        buckets = partition_patches(catalog)
+        rendered = render_all_files(catalog, buckets=buckets)
+        ok, drifts = write_or_check(rendered, args.output_dir, check_only=args.check)
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     counts = {spec.slug: len(buckets[spec]) for spec in PHASE_SPECS}
     total = sum(counts.values())
 

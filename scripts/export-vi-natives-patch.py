@@ -116,16 +116,31 @@ IMPL_VA_TEXT_RE = re.compile(
 )
 
 
+def _parse_uint_hex(value: str, *, max_value: int, label: str) -> int:
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid {label}: expected hex string, got {type(value).__name__}")
+    raw = value.strip()
+    if not raw or raw.startswith(("+", "-")):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    parsed = int(raw, 16)
+    if parsed < 0 or parsed > max_value:
+        raise ValueError(f"Out-of-range {label}: {value!r}")
+    return parsed
+
+
 def norm_hash(value: str) -> str:
-    return f"0x{int(value.strip(), 16):016X}"
+    parsed = _parse_uint_hex(value, max_value=0xFFFFFFFFFFFFFFFF, label="64-bit hash")
+    return f"0x{parsed:016X}"
 
 
 def norm_rva(value: str) -> str:
-    return f"0x{int(value.strip(), 16):08X}"
+    parsed = _parse_uint_hex(value, max_value=0xFFFFFFFF, label="32-bit RVA")
+    return f"0x{parsed:08X}"
 
 
 def norm_va(value: str) -> str:
-    return f"0x{int(value.strip(), 16):09X}"
+    parsed = _parse_uint_hex(value, max_value=0xFFFFFFFFFFFFFFFF, label="64-bit VA")
+    return f"0x{parsed:09X}"
 
 
 def format_upstream_sig(entry: dict[str, Any]) -> str:
@@ -139,9 +154,16 @@ def load_handlers_tsv(path: Path) -> dict[str, str]:
     handlers: dict[str, str] = {}
     with path.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
-        for row in reader:
-            h = norm_hash(row["hash"])
-            rva = norm_rva(row["rva"])
+        fieldnames = reader.fieldnames or []
+        if "hash" not in fieldnames or "rva" not in fieldnames:
+            raise ValueError(f"Missing required 'hash'/'rva' columns in {path}")
+        for line_no, row in enumerate(reader, start=2):
+            raw_hash = row.get("hash")
+            raw_rva = row.get("rva")
+            if raw_hash is None or raw_rva is None or not raw_hash.strip() or not raw_rva.strip():
+                raise ValueError(f"Missing hash or rva value at {path}:{line_no}")
+            h = norm_hash(raw_hash)
+            rva = norm_rva(raw_rva)
             if h in handlers:
                 raise ValueError(f"Duplicate hash {h} in {path}")
             handlers[h] = rva
@@ -509,6 +531,8 @@ def build_export_document(
     entries_by_hash, disc_by_hash, raw_alias_groups, shard_count = load_shards(shards_dir)
 
     # Verify 100.0% catalog coverage across all 6,829 natives and 58 namespaces.
+    if not handlers:
+        raise ValueError("handlers.tsv contains no native entries")
     if len(handlers) != len(vn_by_hash):
         raise ValueError(
             f"handlers.tsv count ({len(handlers)}) != vi-natives.json count ({len(vn_by_hash)})"
@@ -523,7 +547,10 @@ def build_export_document(
         )
 
     for h, (ns, info) in vn_by_hash.items():
-        vn_rva = norm_rva(info["research"]["rva"])
+        research = info.get("research")
+        if not isinstance(research, dict) or "rva" not in research:
+            raise ValueError(f"Missing research.rva for {ns}::{info.get('name', '?')} ({h})")
+        vn_rva = norm_rva(research["rva"])
         if vn_rva != handlers[h]:
             raise ValueError(
                 f"RVA mismatch for {ns}::{info['name']} ({h}): "
@@ -803,11 +830,15 @@ def verify_committed_patch_catalog(
 
     for p in patches:
         h = p["hash"]
+        if norm_hash(h) != h:
+            raise ValueError(f"Non-canonical patch hash format: {h!r}")
         if h in seen_hashes:
             raise ValueError(f"Duplicate hash in patches: {h}")
         seen_hashes.add(h)
         if h not in catalog_rvas:
             raise ValueError(f"Patch hash {h} not found in {natives_map_path.name}")
+        if norm_rva(p["rva"]) != p["rva"]:
+            raise ValueError(f"Non-canonical patch RVA format for {h}: {p['rva']!r}")
         if p["rva"] != catalog_rvas[h]:
             raise ValueError(
                 f"Patch RVA mismatch for {h}: {p['rva']} != {catalog_rvas[h]}"
@@ -823,13 +854,23 @@ def verify_committed_patch_catalog(
         prev_sort_key = sort_key
 
         cats = p.get("categories", [])
-        if not cats:
+        if not isinstance(cats, list) or not cats:
             raise ValueError(f"Patch {h} has empty categories")
         for cat in cats:
             if cat not in CATEGORY_RANK:
                 raise ValueError(f"Unknown category {cat!r} for {h}")
             hashes_by_category[cat].add(h)
-        if cats == ["any_concrete_type_upgrade"]:
+        expected_cats = sorted(set(cats), key=lambda c: CATEGORY_RANK[c])
+        if cats != expected_cats:
+            raise ValueError(
+                f"Patch {h} categories are duplicated or unsorted: {cats!r} != {expected_cats!r}"
+            )
+        expected_sev = resolve_severity(cats)
+        if sev != expected_sev:
+            raise ValueError(
+                f"Patch {h} severity {sev!r} does not match categories {cats!r} (expected {expected_sev!r})"
+            )
+        if sev == "info_any_upgrade":
             ns_pure_any[p["namespace"]] += 1
         else:
             ns_structural[p["namespace"]] += 1
@@ -846,6 +887,37 @@ def verify_committed_patch_catalog(
         raise ValueError("summary.structural_discrepancies mismatch")
     if summary["pure_any_upgrades"] != sum(ns_pure_any.values()):
         raise ValueError("summary.pure_any_upgrades mismatch")
+
+    impl_aliases = doc.get("impl_aliases", [])
+    baseline_confirmations = doc.get("baseline_signature_differs_confirmations", [])
+    alias_natives_total = sum(len(grp.get("natives", [])) for grp in impl_aliases)
+    if summary.get("impl_alias_groups") != len(impl_aliases):
+        raise ValueError("summary.impl_alias_groups does not match impl_aliases")
+    if summary.get("impl_alias_natives") != alias_natives_total:
+        raise ValueError("summary.impl_alias_natives does not match impl_aliases")
+    if summary.get("baseline_signature_differs_confirmations") != len(baseline_confirmations):
+        raise ValueError(
+            "summary.baseline_signature_differs_confirmations does not match baseline confirmations"
+        )
+    expected_sig_resolved = (
+        expected_cat_counts["signature_differs_resolved"] + len(baseline_confirmations)
+    )
+    if summary.get("upstream_signature_differs_resolved") != expected_sig_resolved:
+        raise ValueError("summary.upstream_signature_differs_resolved mismatch")
+
+    # Cross-validate summary.by_namespace against actual patches.
+    by_ns = summary.get("by_namespace", {})
+    patch_namespaces = set(ns_structural.keys()) | set(ns_pure_any.keys())
+    missing_ns = sorted(patch_namespaces - set(by_ns.keys()))
+    if missing_ns:
+        raise ValueError(f"summary.by_namespace missing patch namespaces: {missing_ns}")
+    for ns, ns_info in by_ns.items():
+        actual_pair = (ns_structural[ns], ns_pure_any[ns])
+        recorded_pair = (ns_info["structural"], ns_info["pure_any"])
+        if actual_pair != recorded_pair:
+            raise ValueError(
+                f"summary.by_namespace mismatch for {ns}: patches={actual_pair} vs summary={recorded_pair}"
+            )
 
     # Cross-validate against committed docs/ragetools-diff-report.md.
     md_sections, md_ns_counts = parse_diff_report_sections(diff_report_path)
@@ -931,6 +1003,10 @@ def main(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.standalone and not args.check:
+        print("ERROR: --standalone requires --check.", file=sys.stderr)
+        return 1
+
     using_default_inputs = (
         args.vi_natives == DEFAULT_VI_NATIVES_PATH
         and args.handlers == DEFAULT_HANDLERS_PATH
@@ -940,76 +1016,80 @@ def main(argv: list[str]) -> int:
         args.vi_natives.is_file() and args.handlers.is_file() and args.shards_dir.is_dir()
     )
 
-    if args.check and (args.standalone or (using_default_inputs and not inputs_present)):
-        total_patches, byte_len, sev = verify_committed_patch_catalog(
-            args.out,
-            args.diff_report,
-            repo_root / "profiles" / "natives.1.0.2.1.json",
-        )
-        print(
-            f"OK: {args.out} verified (standalone CI check; {total_patches} patches, "
-            f"{byte_len:,} bytes; critical={sev['critical_crash_hazard']}, "
-            f"high={sev['high_abi_mismatch']}, medium={sev['medium_behavior_stub']}, "
-            f"info={sev['info_any_upgrade']})."
-        )
-        return 0
-
-    handlers = load_handlers_tsv(args.handlers)
-    vn_by_hash, _ = load_vi_natives(args.vi_natives)
-    doc = build_export_document(
-        args.vi_natives,
-        args.handlers,
-        args.shards_dir,
-        args.diff_report,
-    )
-    validate_document(doc, handlers, vn_by_hash)
-    rendered = serialize_json(doc)
-
-    summary = doc["summary"]
-    sev = summary["by_severity"]
-    byte_len = len(rendered.encode("utf-8"))
-
-    if args.check:
-        if not args.out.exists():
-            print(f"ERROR: Missing output file: {args.out}", file=sys.stderr)
-            return 1
-        existing = args.out.read_text(encoding="utf-8")
-        if existing != rendered:
-            print(
-                f"ERROR: {args.out} is out of date. Re-run scripts/export-vi-natives-patch.py.",
-                file=sys.stderr,
+    try:
+        if args.check and (args.standalone or (using_default_inputs and not inputs_present)):
+            total_patches, byte_len, sev = verify_committed_patch_catalog(
+                args.out,
+                args.diff_report,
+                repo_root / "profiles" / "natives.1.0.2.1.json",
             )
-            return 1
-        # Verify serialized JSON parses cleanly.
-        parsed = json.loads(existing)
-        validate_document(parsed, handlers, vn_by_hash)
-        print(
-            f"OK: {args.out} is up to date ({summary['total_patches']} patches, "
-            f"{byte_len:,} bytes; critical={sev['critical_crash_hazard']}, "
-            f"high={sev['high_abi_mismatch']}, medium={sev['medium_behavior_stub']}, "
-            f"info={sev['info_any_upgrade']})."
+            print(
+                f"OK: {args.out} verified (standalone CI check; {total_patches} patches, "
+                f"{byte_len:,} bytes; critical={sev['critical_crash_hazard']}, "
+                f"high={sev['high_abi_mismatch']}, medium={sev['medium_behavior_stub']}, "
+                f"info={sev['info_any_upgrade']})."
+            )
+            return 0
+
+        handlers = load_handlers_tsv(args.handlers)
+        vn_by_hash, _ = load_vi_natives(args.vi_natives)
+        doc = build_export_document(
+            args.vi_natives,
+            args.handlers,
+            args.shards_dir,
+            args.diff_report,
         )
+        validate_document(doc, handlers, vn_by_hash)
+        rendered = serialize_json(doc)
+
+        summary = doc["summary"]
+        sev = summary["by_severity"]
+        byte_len = len(rendered.encode("utf-8"))
+
+        if args.check:
+            if not args.out.exists():
+                print(f"ERROR: Missing output file: {args.out}", file=sys.stderr)
+                return 1
+            existing = args.out.read_text(encoding="utf-8")
+            if existing != rendered:
+                print(
+                    f"ERROR: {args.out} is out of date. Re-run scripts/export-vi-natives-patch.py.",
+                    file=sys.stderr,
+                )
+                return 1
+            # Verify serialized JSON parses cleanly.
+            parsed = json.loads(existing)
+            validate_document(parsed, handlers, vn_by_hash)
+            print(
+                f"OK: {args.out} is up to date ({summary['total_patches']} patches, "
+                f"{byte_len:,} bytes; critical={sev['critical_crash_hazard']}, "
+                f"high={sev['high_abi_mismatch']}, medium={sev['medium_behavior_stub']}, "
+                f"info={sev['info_any_upgrade']})."
+            )
+            return 0
+
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with args.out.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(rendered)
+
+        print(
+            f"Exported {summary['total_patches']} verified 1.0.2.1 ABI patches "
+            f"({summary['structural_discrepancies']} structural + {summary['pure_any_upgrades']} pure Any) "
+            f"across {doc['coverage']['namespaces']} namespaces "
+            f"({doc['coverage']['verified_disasm']}/{doc['coverage']['total_natives']} = "
+            f"{doc['coverage']['coverage_pct']:.1f}% coverage)."
+        )
+        print(
+            f"  Severities: critical_crash_hazard={sev['critical_crash_hazard']}, "
+            f"high_abi_mismatch={sev['high_abi_mismatch']}, "
+            f"medium_behavior_stub={sev['medium_behavior_stub']}, "
+            f"info_any_upgrade={sev['info_any_upgrade']}"
+        )
+        print(f"  Output    : {args.out} ({byte_len:,} bytes)")
         return 0
-
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open("w", encoding="utf-8", newline="\n") as handle:
-        handle.write(rendered)
-
-    print(
-        f"Exported {summary['total_patches']} verified 1.0.2.1 ABI patches "
-        f"({summary['structural_discrepancies']} structural + {summary['pure_any_upgrades']} pure Any) "
-        f"across {doc['coverage']['namespaces']} namespaces "
-        f"({doc['coverage']['verified_disasm']}/{doc['coverage']['total_natives']} = "
-        f"{doc['coverage']['coverage_pct']:.1f}% coverage)."
-    )
-    print(
-        f"  Severities: critical_crash_hazard={sev['critical_crash_hazard']}, "
-        f"high_abi_mismatch={sev['high_abi_mismatch']}, "
-        f"medium_behavior_stub={sev['medium_behavior_stub']}, "
-        f"info_any_upgrade={sev['info_any_upgrade']}"
-    )
-    print(f"  Output    : {args.out} ({byte_len:,} bytes)")
-    return 0
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -50,18 +50,35 @@ def _parse_int_hex(value: Any) -> Optional[int]:
     return None
 
 
-def _norm_hex64(value: Any) -> Optional[str]:
+def _parse_uint_hex(value: Any, *, max_value: int) -> Optional[int]:
     parsed = _parse_int_hex(value)
-    if parsed is None or parsed < 0:
+    if parsed is None or parsed < 0 or parsed > max_value:
+        return None
+    return parsed
+
+
+def _parse_rva_int(value: Any) -> Optional[int]:
+    return _parse_uint_hex(value, max_value=0xFFFFFFFF)
+
+
+def _norm_hex64(value: Any) -> Optional[str]:
+    parsed = _parse_uint_hex(value, max_value=0xFFFFFFFFFFFFFFFF)
+    if parsed is None:
         return None
     return f"0x{parsed:016X}"
 
 
 def _norm_rva(value: Any) -> Optional[str]:
-    parsed = _parse_int_hex(value)
-    if parsed is None or parsed < 0:
+    parsed = _parse_rva_int(value)
+    if parsed is None:
         return None
     return f"0x{parsed:08X}"
+
+
+def _escape_md_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).replace("\r\n", " ").replace("\n", " ").replace("|", "\\|")
 
 
 def _format_signed_hex(delta: int) -> str:
@@ -233,42 +250,62 @@ def diff_native_maps(
     if not isinstance(old_natives_raw, list) or not isinstance(new_natives_raw, list):
         raise ValueError("Both native map profiles must contain a 'natives' list")
 
-    old_by_hash: dict[str, dict[str, Any]] = {}
-    old_by_name_no_hash: dict[str, dict[str, Any]] = {}
-    old_by_name: dict[str, dict[str, Any]] = {}
-    for entry in old_natives_raw:
-        if not isinstance(entry, dict):
-            continue
-        h = _norm_hex64(entry.get("hash"))
-        name = str(entry.get("name", "")).strip()
-        if h is not None:
-            old_by_hash[h] = entry
-        elif name:
-            old_by_name_no_hash[name] = entry
-        if name:
-            old_by_name[name] = entry
-
-    new_by_hash: dict[str, dict[str, Any]] = {}
-    new_by_name_no_hash: dict[str, dict[str, Any]] = {}
-    new_by_name: dict[str, dict[str, Any]] = {}
-    for entry in new_natives_raw:
-        if not isinstance(entry, dict):
-            continue
-        h = _norm_hex64(entry.get("hash"))
-        name = str(entry.get("name", "")).strip()
-        if h is not None:
-            new_by_hash[h] = entry
-        elif name:
-            new_by_name_no_hash[name] = entry
-        if name:
-            new_by_name[name] = entry
-
     added: list[dict[str, Any]] = []
     removed: list[dict[str, Any]] = []
     renamed: list[dict[str, Any]] = []
     rehashed: list[dict[str, Any]] = []
     rva_shifted: list[dict[str, Any]] = []
     warnings: list[BreakingWarning] = []
+
+    old_by_hash: dict[str, dict[str, Any]] = {}
+    old_by_name_no_hash: dict[str, dict[str, Any]] = {}
+    for entry in old_natives_raw:
+        if not isinstance(entry, dict):
+            continue
+        h = _norm_hex64(entry.get("hash"))
+        name = str(entry.get("name", "")).strip()
+        if h is not None:
+            if h in old_by_hash:
+                ns, _ = _split_namespace(name or h)
+                warnings.append(
+                    BreakingWarning(
+                        code="DUPLICATE_NATIVE_HASH",
+                        severity="warning",
+                        namespace=ns,
+                        subject=name or h,
+                        message=f"Duplicate native hash {h} in old profile (later entry overwrote earlier)",
+                        old_value=old_by_hash[h].get("name"),
+                        new_value=name or h,
+                    )
+                )
+            old_by_hash[h] = entry
+        elif name:
+            old_by_name_no_hash[name] = entry
+
+    new_by_hash: dict[str, dict[str, Any]] = {}
+    new_by_name_no_hash: dict[str, dict[str, Any]] = {}
+    for entry in new_natives_raw:
+        if not isinstance(entry, dict):
+            continue
+        h = _norm_hex64(entry.get("hash"))
+        name = str(entry.get("name", "")).strip()
+        if h is not None:
+            if h in new_by_hash:
+                ns, _ = _split_namespace(name or h)
+                warnings.append(
+                    BreakingWarning(
+                        code="DUPLICATE_NATIVE_HASH",
+                        severity="warning",
+                        namespace=ns,
+                        subject=name or h,
+                        message=f"Duplicate native hash {h} in new profile (later entry overwrote earlier)",
+                        old_value=new_by_hash[h].get("name"),
+                        new_value=name or h,
+                    )
+                )
+            new_by_hash[h] = entry
+        elif name:
+            new_by_name_no_hash[name] = entry
 
     matched_old_hashes: set[str] = set()
     matched_new_hashes: set[str] = set()
@@ -313,8 +350,8 @@ def diff_native_maps(
                     )
                 )
 
-        old_rva_int = _parse_int_hex(old_e.get("rva"))
-        new_rva_int = _parse_int_hex(new_e.get("rva"))
+        old_rva_int = _parse_rva_int(old_e.get("rva"))
+        new_rva_int = _parse_rva_int(new_e.get("rva"))
         if old_rva_int != new_rva_int and (old_rva_int is not None or new_rva_int is not None):
             delta = (
                 (new_rva_int - old_rva_int)
@@ -365,8 +402,8 @@ def diff_native_maps(
         matched_old_hashes.add(old_h)
         matched_new_hashes.add(new_h)
         ns, _ = _split_namespace(name)
-        old_rva_int = _parse_int_hex(old_e.get("rva"))
-        new_rva_int = _parse_int_hex(new_e.get("rva"))
+        old_rva_int = _parse_rva_int(old_e.get("rva"))
+        new_rva_int = _parse_rva_int(new_e.get("rva"))
         delta = (
             (new_rva_int - old_rva_int)
             if (old_rva_int is not None and new_rva_int is not None)
@@ -487,7 +524,7 @@ def diff_native_maps(
     rva_shift_stats: dict[str, Any] = {}
     if rva_deltas:
         counts = collections.Counter(rva_deltas)
-        dominant_delta, dominant_count = counts.most_common(1)[0]
+        dominant_delta, dominant_count = min(counts.items(), key=lambda kv: (-kv[1], kv[0]))
         rva_shift_stats = {
             "count": len(rva_deltas),
             "min_delta": min(rva_deltas),
@@ -569,8 +606,14 @@ def diff_build_profiles(
         if old_v != new_v:
             metadata_changes.append({"field": field, "old": old_v, "new": new_v})
 
-    old_caps = set(old_data.get("capabilities") or [])
-    new_caps = set(new_data.get("capabilities") or [])
+    old_caps_raw = old_data.get("capabilities")
+    new_caps_raw = new_data.get("capabilities")
+    for label, raw_caps in (("old", old_caps_raw), ("new", new_caps_raw)):
+        if raw_caps is not None:
+            if not isinstance(raw_caps, list) or not all(isinstance(c, str) for c in raw_caps):
+                raise ValueError(f"{label} profile 'capabilities' must be a list of strings")
+    old_caps = set(old_caps_raw or [])
+    new_caps = set(new_caps_raw or [])
     added_caps = sorted(new_caps - old_caps)
     removed_caps = sorted(old_caps - new_caps)
     for cap in removed_caps:
@@ -616,8 +659,8 @@ def diff_build_profiles(
         old_e = old_entries[key]
         new_e = new_entries[key]
 
-        old_rva_int = _parse_int_hex(old_e.get("rva"))
-        new_rva_int = _parse_int_hex(new_e.get("rva"))
+        old_rva_int = _parse_rva_int(old_e.get("rva"))
+        new_rva_int = _parse_rva_int(new_e.get("rva"))
         if old_rva_int != new_rva_int and (old_rva_int is not None or new_rva_int is not None):
             delta = (
                 (new_rva_int - old_rva_int)
@@ -683,7 +726,7 @@ def diff_build_profiles(
     rva_shift_stats: dict[str, Any] = {}
     if rva_deltas:
         counts = collections.Counter(rva_deltas)
-        dominant_delta, dominant_count = counts.most_common(1)[0]
+        dominant_delta, dominant_count = min(counts.items(), key=lambda kv: (-kv[1], kv[0]))
         rva_shift_stats = {
             "count": len(rva_deltas),
             "min_delta": min(rva_deltas),
@@ -831,7 +874,9 @@ def render_markdown(report: dict[str, Any]) -> str:
             ]
         )
         for mc in meta_changes:
-            lines.append(f"| `{mc['field']}` | `{mc['old']}` | `{mc['new']}` |")
+            lines.append(
+                f"| `{_escape_md_cell(mc['field'])}` | `{_escape_md_cell(mc['old'])}` | `{_escape_md_cell(mc['new'])}` |"
+            )
         lines.append("")
 
     caps = report.get("capabilities")
@@ -856,8 +901,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
         for w in warnings:
             lines.append(
-                f"| `{w['severity']}` | `{w['code']}` | `{w['namespace']}` "
-                f"| `{w['subject']}` | {w['message']} |"
+                f"| `{_escape_md_cell(w['severity'])}` | `{_escape_md_cell(w['code'])}` | `{_escape_md_cell(w['namespace'])}` "
+                f"| `{_escape_md_cell(w['subject'])}` | {_escape_md_cell(w['message'])} |"
             )
         lines.append("")
 
@@ -965,11 +1010,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.markdown_out is not None:
         args.markdown_out.parent.mkdir(parents=True, exist_ok=True)
-        args.markdown_out.write_text(md_text, encoding="utf-8")
+        args.markdown_out.write_text(md_text, encoding="utf-8", newline="\n")
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json_text, encoding="utf-8")
+        args.json_out.write_text(json_text, encoding="utf-8", newline="\n")
 
     if args.format == "markdown":
         print(md_text)

@@ -160,5 +160,47 @@ class GenerateRagetoolsPrsTests(unittest.TestCase):
             self.assertIn("MISSING:", err_buf2.getvalue())
 
 
+    def test_partition_validation_and_cli_error_handling(self) -> None:
+        with self.assertRaisesRegex(ValueError, "JSON must be an object"):
+            GEN.partition_patches([])  # type: ignore[arg-type]
+
+        with self.assertRaisesRegex(ValueError, "Unexpected input schema"):
+            GEN.partition_patches({"schema": "wrong.v1", "patches": []})
+
+        with self.assertRaisesRegex(ValueError, "Duplicate patch hash"):
+            GEN.partition_patches(
+                {
+                    "schema": GEN.EXPECTED_INPUT_SCHEMA,
+                    "patches": [
+                        {"hash": "0x0000000000000001", "severity": "critical_crash_hazard"},
+                        {"hash": "0x0000000000000001", "severity": "critical_crash_hazard"},
+                    ],
+                }
+            )
+
+        with self.assertRaisesRegex(ValueError, "Unmapped severity"):
+            GEN.partition_patches(
+                {
+                    "schema": GEN.EXPECTED_INPUT_SCHEMA,
+                    "patches": [{"hash": "0x0000000000000001", "severity": "unknown_sev"}],
+                }
+            )
+
+        with self.assertRaisesRegex(ValueError, "Malformed patch record"):
+            GEN.partition_patches(
+                {
+                    "schema": GEN.EXPECTED_INPUT_SCHEMA,
+                    "patches": [{"hash": "0x0000000000000001"}],
+                }
+            )
+
+        self.assertEqual(GEN._escape_md_cell("a|b\nc"), "a\\|b c")
+
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            rc = GEN.main(["--input", "/nonexistent/ragetools-pr-patches.json", "--check"])
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR:", err_buf.getvalue())
+
 if __name__ == "__main__":
     unittest.main()

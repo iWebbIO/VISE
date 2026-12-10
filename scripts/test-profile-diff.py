@@ -328,5 +328,68 @@ class TestProfileDiffCli(unittest.TestCase):
             self.assertIn("mismatched profile schemas", err_buf.getvalue())
 
 
+
+class TestProfileDiffHardening(unittest.TestCase):
+    def test_rejects_negative_and_overflow_hex_bounds(self) -> None:
+        self.assertIsNone(profile_diff._norm_hex64("-0x1"))
+        self.assertIsNone(profile_diff._norm_hex64("0x10000000000000000"))
+        self.assertIsNone(profile_diff._norm_rva("-0x10"))
+        self.assertIsNone(profile_diff._norm_rva("0x100000000"))
+        self.assertIsNone(profile_diff._parse_rva_int("-0x10"))
+        self.assertIsNone(profile_diff._parse_rva_int("0x100000000"))
+        self.assertEqual(profile_diff._norm_hex64("0xFFFFFFFFFFFFFFFF"), "0xFFFFFFFFFFFFFFFF")
+        self.assertEqual(profile_diff._norm_rva("0xFFFFFFFF"), "0xFFFFFFFF")
+
+    def test_duplicate_hash_emits_warning_and_dominant_delta_tiebreak_is_deterministic(self) -> None:
+        old_p = {
+            "schema": "vise.native_map.v1",
+            "build": "1.0.2.1",
+            "natives": [
+                {"hash": "0x0000000000000001", "name": "MISC::ONE", "rva": "0x00001000"},
+                {"hash": "0x0000000000000001", "name": "MISC::ONE_DUP", "rva": "0x00001000"},
+                {"hash": "0x0000000000000002", "name": "MISC::TWO", "rva": "0x00002000"},
+            ],
+        }
+        new_p = {
+            "schema": "vise.native_map.v1",
+            "build": "1.0.2.2",
+            "natives": [
+                # Tied RVA deltas: +0x200 vs +0x100 -> deterministic tie-break picks +0x100
+                {"hash": "0x0000000000000001", "name": "MISC::ONE_DUP", "rva": "0x00001200"},
+                {"hash": "0x0000000000000002", "name": "MISC::TWO", "rva": "0x00002100"},
+            ],
+        }
+        report = profile_diff.diff_profiles(old_p, new_p)
+        codes = [w["code"] for w in report["warnings"]]
+        self.assertIn("DUPLICATE_NATIVE_HASH", codes)
+        self.assertEqual(report["rva_shift_stats"]["dominant_delta"], 0x100)
+        self.assertEqual(report["rva_shift_stats"]["dominant_delta_hex"], "+0x100")
+
+    def test_malformed_capabilities_rejected_and_markdown_cells_escaped(self) -> None:
+        old_bp = {"schema": "vise.profile.v1", "build": "1.0.2.1", "capabilities": "script_tick"}
+        new_bp = {"schema": "vise.profile.v1", "build": "1.0.3.0", "capabilities": ["script_tick"]}
+        with self.assertRaisesRegex(ValueError, "capabilities"):
+            profile_diff.diff_profiles(old_bp, new_bp)
+
+        # Markdown pipe/newline escaping in warning table cells
+        old_nm = {
+            "schema": "vise.native_map.v1",
+            "build": "1.0.2.1",
+            "natives": [
+                {
+                    "hash": "0x0000000000000001",
+                    "name": "MISC::PIPE_TEST",
+                    "rva": "0x00001000",
+                    "signature": "(int a|b)\n-> void",
+                }
+            ],
+        }
+        new_nm = copy.deepcopy(old_nm)
+        new_nm["natives"][0]["signature"] = "(int a|c) -> int"
+        report = profile_diff.diff_profiles(old_nm, new_nm)
+        md = profile_diff.render_markdown(report)
+        self.assertIn("a\\|c", md)
+        self.assertNotIn("(int a|c)", md)
+
 if __name__ == "__main__":
     unittest.main()
