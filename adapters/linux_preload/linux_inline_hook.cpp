@@ -74,6 +74,9 @@ void* mmap_near_rip(uint64_t target_addr,
                     std::size_t page_size,
                     const std::vector<ProcMapEntry>& maps) noexcept
 {
+    if (alloc_size == 0u || page_size == 0u)
+        return nullptr;
+
     auto try_hint = [target_addr, alloc_size](uint64_t hint) noexcept -> void* {
         if (hint < 0x10000u)
             return nullptr;
@@ -217,8 +220,10 @@ std::optional<uint64_t> find_near_rip_gap(const std::vector<ProcMapEntry>& maps,
                                 : std::numeric_limits<uint64_t>::max();
     const uint64_t hi_bound = align_down_u64(hi_raw, page_size);
 
-    if (hi_bound <= lo_bound || (hi_bound - lo_bound) < aligned_size)
+    if (lo_bound == std::numeric_limits<uint64_t>::max() ||
+        hi_bound <= lo_bound || (hi_bound - lo_bound) < aligned_size) {
         return std::nullopt;
+    }
 
     try {
         std::vector<std::pair<uint64_t, uint64_t>> occupied;
@@ -253,8 +258,10 @@ std::optional<uint64_t> find_near_rip_gap(const std::vector<ProcMapEntry>& maps,
         auto consider_gap = [&](uint64_t gap_start, uint64_t gap_end) noexcept {
             const uint64_t aligned_start = align_up_u64(gap_start, page_size);
             const uint64_t aligned_end = align_down_u64(gap_end, page_size);
-            if (aligned_end <= aligned_start || (aligned_end - aligned_start) < aligned_size)
+            if (aligned_start == std::numeric_limits<uint64_t>::max() ||
+                aligned_end <= aligned_start || (aligned_end - aligned_start) < aligned_size) {
                 return;
+            }
 
             const uint64_t max_start = aligned_end - aligned_size;
             uint64_t candidate = aligned_start;
@@ -378,6 +385,20 @@ bool LinuxInlineHook::install(void* target,
         return false;
     }
 
+    const auto target_addr_check =
+        static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(target));
+    const auto detour_addr_check =
+        static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(detour));
+    if (target_addr_check > std::numeric_limits<uint64_t>::max() - patch_len) {
+        set_error(out_error, "linux inline hook target address range overflows 64-bit space");
+        return false;
+    }
+    if (detour_addr_check >= target_addr_check &&
+        detour_addr_check < target_addr_check + patch_len) {
+        set_error(out_error, "linux inline hook detour must not overlap target prologue");
+        return false;
+    }
+
 #if VISE_LINUX_INLINE_HOOK_X64
     const auto* target_bytes = static_cast<const uint8_t*>(target);
     if (std::memcmp(target_bytes, expected_prologue.data(), patch_len) != 0) {
@@ -386,8 +407,12 @@ bool LinuxInlineHook::install(void* target,
     }
 
     const std::size_t page_size = query_page_size();
-    const auto target_addr = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(target));
-    const auto detour_addr = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(detour));
+    if (page_size < max_patch_len + abs_jmp_len) {
+        set_error(out_error, "linux inline hook page size too small for trampoline");
+        return false;
+    }
+    const auto target_addr = target_addr_check;
+    const auto detour_addr = detour_addr_check;
 
     std::vector<ProcMapEntry> maps;
     {
@@ -432,6 +457,11 @@ bool LinuxInlineHook::install(void* target,
         const std::size_t relay_offset =
             static_cast<std::size_t>(align_up_u64(patch_len + resume_jmp.size(), 16u));
         std::array<uint8_t, 14> detour_jmp{};
+        if (relay_offset > page_size || detour_jmp.size() > page_size - relay_offset) {
+            (void)munmap(tramp, page_size);
+            set_error(out_error, "linux inline hook near-RIP relay exceeds trampoline page");
+            return false;
+        }
         encode_abs_jmp64(detour_addr, detour_jmp);
         std::memcpy(tramp_bytes + relay_offset, detour_jmp.data(), detour_jmp.size());
 
@@ -468,9 +498,14 @@ bool LinuxInlineHook::install(void* target,
 
     const uint64_t target_page_start = align_down_u64(target_addr, page_size);
     const uint64_t target_page_end = align_up_u64(target_addr + patch_len, page_size);
-    const auto target_protect_len = static_cast<std::size_t>(target_page_end - target_page_start);
+    const bool valid_page_span =
+        target_page_end > target_page_start &&
+        target_page_end != std::numeric_limits<uint64_t>::max() &&
+        ((target_page_end - target_page_start) % page_size) == 0u;
+    const auto target_protect_len =
+        valid_page_span ? static_cast<std::size_t>(target_page_end - target_page_start) : 0u;
     const std::size_t page_count = target_protect_len / page_size;
-    if (page_count == 0u || page_count > original_page_prots_.size()) {
+    if (!valid_page_span || page_count == 0u || page_count > original_page_prots_.size()) {
         if (out_trampoline != nullptr)
             out_trampoline->store(nullptr, std::memory_order_release);
         (void)munmap(tramp, page_size);
@@ -535,8 +570,15 @@ bool LinuxInlineHook::uninstall() noexcept
 #if VISE_LINUX_INLINE_HOOK_X64
     const std::size_t page_size = query_page_size();
     const auto target_addr = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(target_));
+    if (target_addr > std::numeric_limits<uint64_t>::max() - patch_len_)
+        return false;
     const uint64_t target_page_start = align_down_u64(target_addr, page_size);
     const uint64_t target_page_end = align_up_u64(target_addr + patch_len_, page_size);
+    if (target_page_end <= target_page_start ||
+        target_page_end == std::numeric_limits<uint64_t>::max() ||
+        ((target_page_end - target_page_start) % page_size) != 0u) {
+        return false;
+    }
     const auto target_protect_len = static_cast<std::size_t>(target_page_end - target_page_start);
     const std::size_t page_count = target_protect_len / page_size;
     void* target_page_ptr =

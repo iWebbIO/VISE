@@ -80,7 +80,8 @@ std::optional<PdataDirectoryInfo> parse_pe64_pdata_directory(
     const uint32_t exc_rva = read_le<uint32_t>(exc_entry);
     const uint32_t exc_size = read_le<uint32_t>(exc_entry + 4u);
 
-    if (exc_rva == 0u || exc_size < sizeof(PeRuntimeFunction))
+    const std::size_t headers_end = opt_off + size_of_opt;
+    if (exc_rva == 0u || exc_rva < headers_end || exc_size < sizeof(PeRuntimeFunction))
         return std::nullopt;
     if (exc_rva >= image_size || exc_size > (image_size - exc_rva))
         return std::nullopt;
@@ -95,8 +96,10 @@ bool extract_gta6_native_hash_from_stub(const uint8_t* entry,
                                         uint64_t& out_hash,
                                         const uint8_t* function_end) noexcept
 {
-    if (!entry || !image_begin || !image_end || entry < image_begin || entry >= image_end)
+    if (!entry || !image_begin || !image_end || image_end <= image_begin ||
+        entry < image_begin || entry >= image_end) {
         return false;
+    }
 
     // The compare and the jump must sit inside the handler itself. A caller that knows
     // the function's end (a .pdata entry) passes it, so a short function just before a
@@ -221,6 +224,8 @@ std::vector<DiscoveredNative> scan_pdata_natives(std::span<const uint8_t> image_
         std::memcpy(&rf, table + idx * sizeof(PeRuntimeFunction), sizeof(rf));
         if (rf.begin_address == 0u || rf.begin_address >= effective_size ||
             rf.end_address <= rf.begin_address)
+            continue;
+        if (rf.end_address != 0u && rf.end_address <= rf.begin_address)
             continue;
 
         const uint8_t* function_end =

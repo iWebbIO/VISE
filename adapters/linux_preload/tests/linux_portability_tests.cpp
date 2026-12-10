@@ -1460,6 +1460,125 @@ void test_live_x64_inline_hook_lifecycle()
 
 #endif // defined(__linux__) && defined(__x86_64__)
 
+void test_hardening_regressions()
+{
+    // 1. LinuxInlineHook::install() rejects self-hook, overlapping detour inside
+    //    [target, target + patch_len), and 64-bit address wraparound.
+    {
+        vise::linux_preload::LinuxInlineHook hook;
+        std::array<uint8_t, 16> code{};
+        code.fill(0x90u);
+        const std::span<const uint8_t> expected8(code.data(), 8u);
+        std::string err;
+
+        // target == detour
+        EXPECT(!hook.install(code.data(), code.data(), expected8, 8u, &err));
+        EXPECT(!err.empty());
+        EXPECT(!hook.installed());
+
+        // detour inside [target, target + patch_len)
+        err.clear();
+        EXPECT(!hook.install(code.data(), code.data() + 1u, expected8, 8u, &err));
+        EXPECT(!err.empty());
+        EXPECT(!hook.installed());
+
+        err.clear();
+        EXPECT(!hook.install(code.data(), code.data() + 7u, expected8, 8u, &err));
+        EXPECT(!err.empty());
+        EXPECT(!hook.installed());
+
+        // target address wraparound (UINT64_MAX - 4 + 8 wraps 64-bit address space)
+        err.clear();
+        void* const wrapping_target = reinterpret_cast<void*>(
+            static_cast<std::uintptr_t>(std::numeric_limits<uint64_t>::max() - 4u));
+        EXPECT(!hook.install(wrapping_target, code.data(), expected8, 8u, &err));
+        EXPECT(!err.empty());
+        EXPECT(!hook.installed());
+    }
+
+    // 2. find_near_rip_gap() handles high-address lo_bound saturation without wrapping.
+    {
+        const std::vector<vise::linux_preload::ProcMapEntry> empty_maps;
+        const uint64_t near_max = std::numeric_limits<uint64_t>::max() - 0x200ULL;
+        EXPECT(!vise::linux_preload::find_near_rip_gap(
+                    empty_maps, near_max, 4096u, 4096u, 0x100ULL)
+                    .has_value());
+    }
+
+    // 3. find_mapped_pe_in_maps() rejects a zero-base mapping even with valid PE64 bytes.
+    {
+        constexpr uint32_t img_size = 0x4000u;
+        constexpr uint32_t ts = 0x6AF783D4u;
+        const auto pe_bytes = build_synthetic_pe64(img_size, ts, 0x2000u, 24u);
+
+        vise::core::Profile profile{};
+        profile.build = "1.0.2.1";
+        profile.executable = "game_scarlett_master.exe";
+        profile.pe_image_size = img_size;
+        profile.coff_timestamp = ts;
+
+        const std::vector<vise::linux_preload::ProcMapEntry> zero_base_maps = {
+            vise::linux_preload::ProcMapEntry{
+                0u, img_size, true, false, true, true, 0u, 0u, 0u, 0u, ""},
+        };
+        SyntheticMemorySpace space{};
+        space.regions.push_back({0u, pe_bytes.data(), pe_bytes.size()});
+
+        EXPECT(!vise::linux_preload::find_mapped_pe_in_maps(
+                    zero_base_maps, profile, &SyntheticMemorySpace::read, &space)
+                    .has_value());
+    }
+
+    // 4. parse_pe64_pdata_directory() rejects .pdata RVA overlapping PE headers.
+    {
+        // Headers end at 0x80 + 4 + 20 + 240 = 0x188; placing .pdata at 0x100 overlaps headers.
+        const auto overlap_img = build_synthetic_pe64(0x4000u, 0x6AF783D4u, 0x100u, 24u);
+        EXPECT(!vise::linux_preload::parse_pe64_pdata_directory(overlap_img).has_value());
+        EXPECT(vise::linux_preload::scan_pdata_natives(overlap_img).empty());
+    }
+
+    // 5. scan_pdata_natives() skips RUNTIME_FUNCTION entries with inverted end_address
+    //    (end_address != 0 && end_address <= begin_address) while keeping valid entries.
+    {
+        constexpr uint32_t img_size = 0x6000u;
+        constexpr uint32_t pdata_rva = 0x1000u;
+        constexpr uint32_t pdata_size =
+            static_cast<uint32_t>(3u * sizeof(vise::linux_preload::PeRuntimeFunction));
+        auto img = build_synthetic_pe64(img_size, 0x6AF783D4u, pdata_rva, pdata_size);
+
+        const auto write_stub = [&](uint32_t rva, uint64_t hash) {
+            const uint8_t stub[] = {0x83u, 0x79u, 0x10u, 0x00u, 0x78u, 0x06u};
+            std::memcpy(img.data() + rva, stub, sizeof(stub));
+            img[rva + 12u] = 0x48u;
+            img[rva + 13u] = 0xB8u;
+            write_le<uint64_t>(img, rva + 14u, hash);
+        };
+
+        constexpr uint32_t bad_equal_rva = 0x2000u;
+        constexpr uint32_t bad_inverted_rva = 0x2100u;
+        constexpr uint32_t good_rva = 0x2200u;
+        constexpr uint64_t good_hash = 0xCAFEBABE11223344ULL;
+
+        write_stub(bad_equal_rva, 0x1111111111111111ULL);
+        write_stub(bad_inverted_rva, 0x2222222222222222ULL);
+        write_stub(good_rva, good_hash);
+
+        const std::array<vise::linux_preload::PeRuntimeFunction, 3> rfs{{
+            {bad_equal_rva, bad_equal_rva, 0x4000u},            // end == begin -> invalid
+            {bad_inverted_rva, bad_inverted_rva - 4u, 0x4000u}, // end < begin  -> invalid
+            {good_rva, good_rva + 0x20u, 0x4000u},              // valid
+        }};
+        std::memcpy(img.data() + pdata_rva, rfs.data(), sizeof(rfs));
+
+        const auto found = vise::linux_preload::scan_pdata_natives(img);
+        EXPECT(found.size() == 1u);
+        if (found.size() == 1u) {
+            EXPECT(found[0].rva == good_rva);
+            EXPECT(found[0].hash == good_hash);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1472,6 +1591,7 @@ int main()
     test_pdata_scanner_edge_cases();
     test_inline_hook_edge_cases();
     test_inline_hook_atomic_trampoline_publication();
+    test_hardening_regressions();
 #if defined(__linux__) && defined(__x86_64__)
     test_live_x64_inline_hook_lifecycle();
 #endif

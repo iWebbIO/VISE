@@ -24,6 +24,7 @@ namespace vise::linux_preload {
 namespace {
 
 constexpr std::size_t pe_header_scan_bytes = 4096u;
+constexpr std::size_t max_proc_maps_bytes = 64u * 1024u * 1024u;
 
 int hex_digit_value(char ch) noexcept
 {
@@ -150,7 +151,8 @@ bool linux_safe_read_memory(uint64_t address,
 {
     (void)user;
     if (!out || length == 0u || address == 0u ||
-        length > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max())) {
+        length > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max()) ||
+        address > std::numeric_limits<uint64_t>::max() - length) {
         return false;
     }
 
@@ -354,7 +356,7 @@ std::optional<vise::core::MappedImageMatch> find_mapped_pe_in_maps(
     std::array<std::byte, pe_header_scan_bytes> header_buffer{};
 
     for (const auto& entry : maps) {
-        if (!entry.readable || entry.size() < pe_header_scan_bytes)
+        if (!entry.readable || entry.start == 0u || entry.size() < pe_header_scan_bytes)
             continue;
         if (is_kernel_special_mapping(entry.pathname))
             continue;
@@ -404,8 +406,14 @@ bool read_proc_self_maps(std::string& out_text)
     while (stream) {
         stream.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
         const std::streamsize count = stream.gcount();
-        if (count > 0)
-            out_text.append(buffer.data(), static_cast<std::size_t>(count));
+        if (count > 0) {
+            const auto chunk = static_cast<std::size_t>(count);
+            if (chunk > max_proc_maps_bytes - out_text.size()) {
+                out_text.clear();
+                return false;
+            }
+            out_text.append(buffer.data(), chunk);
+        }
     }
     return !stream.bad();
 #else
