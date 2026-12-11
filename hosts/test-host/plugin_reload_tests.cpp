@@ -480,9 +480,14 @@ bool test_hardening()
     CHECK(baseline_shadows.size() == 1u);
 
 #if defined(__linux__)
-    // Malformed ELF DT_SYMENT must be rejected before shadow copying.
+    // Malformed ELF DT_SYMENT (both non-matching and explicit zero) must be rejected before shadow copying.
     CHECK(copy(reload_new, source));
     CHECK(patch_elf_dynamic_entry(source, DT_SYMENT, sizeof(Elf64_Sym) + 8u));
+    CHECK(manager.reload_plugin(source).error == PluginLoadError::module_load_failed);
+    CHECK(shadows(temp) == baseline_shadows);
+
+    CHECK(copy(reload_new, source));
+    CHECK(patch_elf_dynamic_entry(source, DT_SYMENT, 0u));
     CHECK(manager.reload_plugin(source).error == PluginLoadError::module_load_failed);
     CHECK(shadows(temp) == baseline_shadows);
 

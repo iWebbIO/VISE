@@ -207,6 +207,7 @@ PluginBinary inspect(BinaryFile& file)
         return PluginBinary::invalid;
     }
     uint64_t symtab = 0, strtab = 0, strsize = 0, syment = 0, sysv_hash = 0, gnu_hash = 0;
+    bool has_syment = false;
     for (uint64_t pos = 0; pos < dynamic.p_filesz / sizeof(Elf64_Dyn); ++pos) {
         Elf64_Dyn entry{};
         if (!file.read(dynamic.p_offset + pos * sizeof(entry), entry))
@@ -217,7 +218,7 @@ PluginBinary inspect(BinaryFile& file)
         case DT_SYMTAB: symtab = entry.d_un.d_ptr; break;
         case DT_STRTAB: strtab = entry.d_un.d_ptr; break;
         case DT_STRSZ: strsize = entry.d_un.d_val; break;
-        case DT_SYMENT: syment = entry.d_un.d_val; break;
+        case DT_SYMENT: syment = entry.d_un.d_val; has_syment = true; break;
         case DT_HASH: sysv_hash = entry.d_un.d_ptr; break;
         case DT_GNU_HASH: gnu_hash = entry.d_un.d_ptr; break;
         default: break;
@@ -227,7 +228,7 @@ PluginBinary inspect(BinaryFile& file)
     const auto strings = to_offset(strtab);
     if (symtab == 0 || strtab == 0 || !symbols || !strings ||
         strsize > file.size() - *strings ||
-        (syment != 0 && syment != sizeof(Elf64_Sym))) {
+        (has_syment && syment != sizeof(Elf64_Sym))) {
         return PluginBinary::invalid;
     }
     const uint64_t max_symbols = (file.size() - *symbols) / sizeof(Elf64_Sym);
