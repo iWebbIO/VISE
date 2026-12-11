@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <limits>
 #include <utility>
 
 namespace vise::core {
@@ -309,6 +310,14 @@ bool build_kit_atlas(std::span<const uint8_t> fontlib,
             for (const auto& glyph : raster.glyphs) {
                 uint32_t gx = 0u;
                 uint32_t gy = 0u;
+                if (glyph.w < 1 || glyph.h < 1 ||
+                    glyph.xoff < std::numeric_limits<int16_t>::min() ||
+                    glyph.xoff > std::numeric_limits<int16_t>::max() ||
+                    glyph.advance < std::numeric_limits<int16_t>::min() ||
+                    glyph.advance > std::numeric_limits<int16_t>::max()) {
+                    reason = "font " + std::string(face.font) + " has out-of-range glyph metrics";
+                    return false;
+                }
                 const auto gw = static_cast<uint32_t>(glyph.w);
                 const auto gh = static_cast<uint32_t>(glyph.h);
                 if (!packer.place(gw, gh, gx, gy))

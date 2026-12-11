@@ -476,6 +476,256 @@ bool test_atlas_needs_every_face()
     return true;
 }
 
+
+bool test_truncated_font_header_and_tags_report_cut_short()
+{
+    const uint32_t codes[] = {72u};
+    // Valid 8-byte GFX signature + 1-byte RECT, truncated before frame rate/count.
+    std::vector<uint8_t> short_header = {'G', 'F', 'X', 10, 9, 0, 0, 0, 0};
+    FontRaster raster;
+    std::string why;
+    CHECK(!rasterize_font(short_header, "test_font", 40, codes, raster, why));
+    CHECK(why.find("cut short") != std::string::npos);
+
+    // Long tag header (length == 63) truncated before its 4-byte length field.
+    std::vector<uint8_t> trunc_long = {'G', 'F', 'X', 10, 16, 0, 0, 0, 0, 0, 30, 1, 0};
+    u16(trunc_long, (75u << 6) | 63u);
+    u16(trunc_long, 10u); // only 2 of 4 length bytes
+    CHECK(!rasterize_font(trunc_long, "test_font", 40, codes, raster, why));
+    CHECK(why.find("cut short") != std::string::npos);
+
+    // Tag whose declared length extends past EOF.
+    std::vector<uint8_t> trunc_body = {'G', 'F', 'X', 10, 20, 0, 0, 0, 0, 0, 30, 1, 0};
+    u16(trunc_body, (75u << 6) | 20u);
+    u8(trunc_body, 0u); // only 1 of 20 bytes
+    CHECK(!rasterize_font(trunc_body, "test_font", 40, codes, raster, why));
+    CHECK(why.find("cut short") != std::string::npos);
+    return true;
+}
+
+bool test_glyph_new_styles_validation()
+{
+    const uint32_t codes[] = {72u};
+    // Unsupported fill style type (0x10 linear gradient) inside StateNewStyles.
+    {
+        BitWriter w;
+        w.ub(1, 4); // nfill
+        w.ub(0, 4); // nline
+        w.ub(0, 1); // style change
+        w.ub(16, 5); // StateNewStyles
+        std::vector<uint8_t> shape = w.bytes;
+        u8(shape, 1u);    // 1 fill style
+        u8(shape, 0x10u); // unsupported gradient fill type
+        u8(shape, 0u);    // would be misread as 0 line styles if loop just broke
+        u8(shape, 0x00u); // nfill=0, nline=0
+        u8(shape, 0x00u); // EndShapeRecord
+        std::vector<uint8_t> tags;
+        tag(tags, 75, font_tag_body("test_font", shape));
+        FontRaster raster;
+        std::string why;
+        CHECK(!rasterize_font(gfx_file(tags), "test_font", 40, codes, raster, why));
+        CHECK(why.find("no end") != std::string::npos);
+    }
+    // Extended 0xFF line-style count (0 lines) inside StateNewStyles succeeds cleanly.
+    {
+        BitWriter w;
+        w.ub(1, 4);
+        w.ub(0, 4);
+        w.ub(0, 1);
+        w.ub(16, 5); // StateNewStyles
+        std::vector<uint8_t> shape = w.bytes;
+        u8(shape, 0u);    // 0 fill styles
+        u8(shape, 0xFFu); // extended line-style count
+        u16(shape, 0u);   // 0 line styles
+        u8(shape, 0x10u); // nfill=1, nline=0
+        u8(shape, 0x00u); // EndShapeRecord
+        std::vector<uint8_t> tags;
+        tag(tags, 75, font_tag_body("test_font", shape));
+        FontRaster raster;
+        std::string why;
+        CHECK(rasterize_font(gfx_file(tags), "test_font", 40, codes, raster, why));
+        CHECK(raster.glyphs.size() == 1u);
+    }
+    return true;
+}
+
+bool test_negative_font_metrics_refused()
+{
+    const uint32_t codes[] = {72u};
+    const auto check_case = [&](int16_t raw_asc, int16_t raw_desc) {
+        auto body = font_tag_body("test_font");
+        // Layout starts 11 bytes before the end: ascent(2) descent(2) leading(2) adv(2) bounds(1) kern(2).
+        const std::size_t asc_pos = body.size() - 11u;
+        const uint16_t asc_u = static_cast<uint16_t>(raw_asc);
+        const uint16_t desc_u = static_cast<uint16_t>(raw_desc);
+        body[asc_pos] = static_cast<uint8_t>(asc_u & 0xFFu);
+        body[asc_pos + 1u] = static_cast<uint8_t>((asc_u >> 8) & 0xFFu);
+        body[asc_pos + 2u] = static_cast<uint8_t>(desc_u & 0xFFu);
+        body[asc_pos + 3u] = static_cast<uint8_t>((desc_u >> 8) & 0xFFu);
+        std::vector<uint8_t> tags;
+        tag(tags, 75, body);
+        FontRaster raster;
+        std::string why;
+        if (rasterize_font(gfx_file(tags), "test_font", 40, codes, raster, why))
+            return false;
+        return why.find("broken metrics") != std::string::npos;
+    };
+    // Large negative ascent paired with large positive descent (total height > 0).
+    CHECK(check_case(-10000, 20000));
+    // Raw -1 at px=40 rounds via ceil(-1 * 40 / 20480) to 0 if not rejected pre-scaling.
+    CHECK(check_case(-1, 4096));
+    CHECK(check_case(16384, -1));
+    return true;
+}
+
+bool test_icon_truncated_header_and_sprite()
+{
+    IconBitmap icon;
+    std::string why;
+    // Valid 8-byte header + 1 byte (RECT nbits = 0 => header needs 5 bytes, only 1 present).
+    std::vector<uint8_t> short_header = {'G', 'F', 'X', 10, 9, 0, 0, 0, 0};
+    CHECK(!render_icon(short_header, "t.Main_Button_1", 1.0 / 20.0, 1, icon, why));
+    CHECK(why.find("cut short") != std::string::npos);
+
+    // DefineSprite with only 2 bytes (missing 2-byte frame count).
+    std::vector<uint8_t> tags;
+    tag(tags, 39, {2u, 0u});
+    CHECK(!render_icon(with_export(tags, 2u, "t.Main_Button_1"), "t.Main_Button_1", 1.0 / 20.0, 1,
+                       icon, why));
+    CHECK(why.find("cut short") != std::string::npos);
+    return true;
+}
+
+bool test_icon_shape_requires_end_record()
+{
+    std::vector<uint8_t> shape;
+    u16(shape, 1u);
+    u8(shape, 0u); // 0-bit bounds RECT
+    u8(shape, 1u); // 1 solid fill
+    u8(shape, 0u);
+    u8(shape, 255u);
+    u8(shape, 0u);
+    u8(shape, 0u);
+    u8(shape, 255u);
+    u8(shape, 0u); // 0 line styles
+    BitWriter w;
+    w.ub(1, 4); // nfill
+    w.ub(0, 4); // nline
+    w.ub(0, 1);
+    w.ub(0x05, 5); // move + fill1
+    w.ub(10, 5);
+    w.sb(0, 10);
+    w.sb(0, 10);
+    w.ub(1, 1);
+    // One horizontal straight edge; intentionally omit EndShapeRecord (000000).
+    w.ub(1, 1);
+    w.ub(1, 1);
+    w.ub(8, 4); // 10 bits
+    w.ub(0, 1);
+    w.ub(0, 1);
+    w.sb(100, 10);
+    // Pad remaining bits of the last byte with 1s so br.p reaches end without seeing fl==0.
+    while (w.bit != 0)
+        w.ub(1, 1);
+    shape.insert(shape.end(), w.bytes.begin(), w.bytes.end());
+
+    std::vector<uint8_t> tags;
+    tag(tags, 32, shape);
+    tag(tags, 39, sprite_tag_body(2u, 1u));
+    IconBitmap icon;
+    std::string why;
+    CHECK(!render_icon(with_export(tags, 2u, "t.Main_Button_1"), "t.Main_Button_1", 1.0 / 20.0, 1,
+                       icon, why));
+    CHECK(why.find("does not draw") != std::string::npos);
+    return true;
+}
+
+bool test_icon_zero_area_rejected()
+{
+    // A filled-only horizontal line (y0 == y1 == 0) has zero height when pad == 0.
+    std::vector<uint8_t> shape;
+    u16(shape, 1u);
+    u8(shape, 0u);
+    u8(shape, 1u);
+    u8(shape, 0u);
+    u8(shape, 255u);
+    u8(shape, 0u);
+    u8(shape, 0u);
+    u8(shape, 255u);
+    u8(shape, 0u);
+    BitWriter w;
+    w.ub(1, 4);
+    w.ub(0, 4);
+    w.ub(0, 1);
+    w.ub(0x05, 5);
+    w.ub(10, 5);
+    w.sb(0, 10);
+    w.sb(0, 10);
+    w.ub(1, 1);
+    w.ub(1, 1);
+    w.ub(1, 1);
+    w.ub(8, 4);
+    w.ub(0, 1);
+    w.ub(0, 1);
+    w.sb(200, 10);
+    w.ub(0, 1); // EndShapeRecord
+    w.ub(0, 5);
+    shape.insert(shape.end(), w.bytes.begin(), w.bytes.end());
+
+    std::vector<uint8_t> tags;
+    tag(tags, 32, shape);
+    tag(tags, 39, sprite_tag_body(2u, 1u));
+    IconBitmap icon;
+    std::string why;
+    CHECK(!render_icon(with_export(tags, 2u, "t.Main_Button_1"), "t.Main_Button_1", 1.0 / 20.0, 0,
+                       icon, why));
+    CHECK(why.find("nothing to draw") != std::string::npos);
+    CHECK(icon.w == 0 && icon.h == 0 && icon.rgba.empty());
+    return true;
+}
+
+bool test_atlas_rejects_out_of_range_glyph_xoff()
+{
+    // Build a glyph positioned at x = 30,000,000 twips (~43,943 px at 30 px -> overflows int16_t xoff).
+    BitWriter w;
+    w.ub(1, 4);
+    w.ub(0, 4);
+    w.ub(0, 1);
+    w.ub(0x05, 5);
+    w.ub(26, 5);
+    w.sb(30000000, 26);
+    w.sb(-10240, 26);
+    w.ub(1, 1);
+    const auto edge = [&w](int32_t dx, int32_t dy) {
+        w.ub(1, 1);
+        w.ub(1, 1);
+        w.ub(14, 4);
+        w.ub(0, 1);
+        if (dx == 0) {
+            w.ub(1, 1);
+            w.sb(dy, 16);
+        } else {
+            w.ub(0, 1);
+            w.sb(dx, 16);
+        }
+    };
+    edge(10240, 0);
+    edge(0, 10240);
+    edge(-10240, 0);
+    edge(0, -10240);
+    w.ub(0, 1);
+    w.ub(0, 5);
+
+    std::vector<uint8_t> tags;
+    for (const auto& name : kit_faces)
+        tag(tags, 75, font_tag_body(name, w.bytes));
+    vise::core::KitAtlas atlas;
+    std::string why;
+    CHECK(!vise::core::build_kit_atlas(gfx_file(tags), icon_file({}), atlas, why));
+    CHECK(why.find("out-of-range glyph metrics") != std::string::npos);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -502,6 +752,13 @@ int main()
         {"atlas_packs_like_the_python_tool", test_atlas_packs_like_the_python_tool},
         {"atlas_places_each_size_together", test_atlas_places_each_size_together},
         {"atlas_needs_every_face", test_atlas_needs_every_face},
+        {"truncated_font_header_and_tags_report_cut_short", test_truncated_font_header_and_tags_report_cut_short},
+        {"glyph_new_styles_validation", test_glyph_new_styles_validation},
+        {"negative_font_metrics_refused", test_negative_font_metrics_refused},
+        {"icon_truncated_header_and_sprite", test_icon_truncated_header_and_sprite},
+        {"icon_shape_requires_end_record", test_icon_shape_requires_end_record},
+        {"icon_zero_area_rejected", test_icon_zero_area_rejected},
+        {"atlas_rejects_out_of_range_glyph_xoff", test_atlas_rejects_out_of_range_glyph_xoff},
     };
     int failed = 0;
     for (const auto& test : tests) {

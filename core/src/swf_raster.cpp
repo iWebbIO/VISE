@@ -226,7 +226,7 @@ bool load_fonts(std::span<const uint8_t> body, std::vector<Font>& fonts)
     for (int i = 0; i < 4; ++i)
         (void)br.ub(n);
     br.align();
-    if (br.bad)
+    if (br.bad || br.p + 4u > body.size())
         return false;
     uint64_t pos = br.p + 4u; // frame rate + frame count
     while (pos + 2u <= body.size()) {
@@ -238,14 +238,16 @@ bool load_fonts(std::span<const uint8_t> body, std::vector<Font>& fonts)
         if (length == 63u) {
             uint32_t longer = 0u;
             if (!read_u32(body, static_cast<std::size_t>(pos), longer))
-                break;
+                return false;
             length = longer;
             pos += 4u;
         }
+        if (length > body.size() - pos)
+            return false;
         const uint64_t end = pos + length;
         if (code == 0u)
             break;
-        if (code == 75u && end <= body.size()) {
+        if (code == 75u) {
             // Read from the tag's own bytes: nothing of the next tag is font data.
             auto font = parse_font3(body.first(static_cast<std::size_t>(end)),
                                     static_cast<std::size_t>(pos));
@@ -351,18 +353,31 @@ bool glyph_edges(std::span<const uint8_t> d,
                     }
                     const uint8_t type = d[p];
                     p += 1u;
-                    if (type == 0u)
-                        p += 3u;
-                    else
+                    if (type != 0u || d.size() - p < 3u) {
+                        br.bad = true;
                         break;
+                    }
+                    p += 3u;
                 }
                 if (br.bad || p >= d.size()) {
                     br.bad = true;
                     break;
                 }
-                br.p = p;
-                const uint32_t lines = d[br.p];
-                br.p += 1u + lines * 5u;
+                uint32_t lines = d[p];
+                p += 1u;
+                if (lines == 0xFFu) {
+                    if (!read_u16(d, p, lines)) {
+                        br.bad = true;
+                        break;
+                    }
+                    p += 2u;
+                }
+                const std::size_t line_bytes = static_cast<std::size_t>(lines) * 5u;
+                if (line_bytes > d.size() - p) {
+                    br.bad = true;
+                    break;
+                }
+                br.p = p + line_bytes;
                 br.bit = 0;
                 nfill = static_cast<int>(br.ub(4));
                 nline = static_cast<int>(br.ub(4));
@@ -443,6 +458,9 @@ std::vector<uint8_t> coverage(const std::vector<Run>& runs,
             const double ay = run.pts[i].y * scale + oy;
             const double bx = run.pts[i + 1u].x * scale + ox;
             const double by = run.pts[i + 1u].y * scale + oy;
+            if (!std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(bx) ||
+                !std::isfinite(by))
+                continue;
             if (ay != by)
                 segs.push_back(Seg{ax, ay, bx, by, run.weight});
         }
@@ -465,11 +483,15 @@ std::vector<uint8_t> coverage(const std::vector<Run>& runs,
                 if (seg.y0 < seg.y1) {
                     if (seg.y0 <= sy && sy < seg.y1) {
                         const double t = (sy - seg.y0) / (seg.y1 - seg.y0);
-                        xs.push_back(Cross{seg.x0 + t * (seg.x1 - seg.x0), seg.wt});
+                        const double cx = seg.x0 + t * (seg.x1 - seg.x0);
+                        if (std::isfinite(cx))
+                            xs.push_back(Cross{cx, seg.wt});
                     }
                 } else if (seg.y1 <= sy && sy < seg.y0) {
                     const double t = (sy - seg.y0) / (seg.y1 - seg.y0);
-                    xs.push_back(Cross{seg.x0 + t * (seg.x1 - seg.x0), -seg.wt});
+                    const double cx = seg.x0 + t * (seg.x1 - seg.x0);
+                    if (std::isfinite(cx))
+                        xs.push_back(Cross{cx, -seg.wt});
                 }
             }
             if (xs.empty())
@@ -488,12 +510,13 @@ std::vector<uint8_t> coverage(const std::vector<Run>& runs,
                 } else if (prev != 0 && wind == 0) {
                     double a = sx;
                     double b = cross.x;
-                    if (b <= 0 || a >= w)
+                    if (!std::isfinite(a) || !std::isfinite(b) || b <= 0.0 ||
+                        a >= static_cast<double>(w) || a >= b)
                         continue;
                     a = std::max(a, 0.0);
                     b = std::min(b, static_cast<double>(w));
-                    const int32_t ia = static_cast<int32_t>(a);
-                    const int32_t ib = static_cast<int32_t>(b);
+                    const int32_t ia = std::clamp<int32_t>(static_cast<int32_t>(a), 0, w - 1);
+                    const int32_t ib = std::clamp<int32_t>(static_cast<int32_t>(b), ia, w);
                     if (ia == ib) {
                         cov[base + ia] += (b - a);
                     } else {
@@ -563,6 +586,10 @@ bool rasterize_font(std::span<const uint8_t> file,
         return false;
     }
 
+    if (font->ascent < 0 || font->descent < 0) {
+        reason = "font " + font->name + " has broken metrics";
+        return false;
+    }
     const double scale = static_cast<double>(px) / kEm;
     const int32_t asc_t = font->ascent ? font->ascent : static_cast<int32_t>(0.8 * kEm);
     const int32_t desc_t = font->descent ? font->descent : static_cast<int32_t>(0.2 * kEm);
@@ -572,7 +599,7 @@ bool rasterize_font(std::span<const uint8_t> file,
     raster.line = round_half_even((asc_t + desc_t + font->leading) * scale);
     raster.line = std::max(raster.line, raster.ascent + raster.descent);
     const int32_t height = raster.ascent + raster.descent + 2 * kPad;
-    if (height < 1 || height > kMaxGlyphSide) {
+    if (raster.ascent < 0 || raster.descent < 0 || height < 1 || height > kMaxGlyphSide) {
         reason = "font " + font->name + " has broken metrics";
         return false;
     }
@@ -886,13 +913,16 @@ Shape parse_shape3(std::span<const uint8_t> d, std::size_t q, uint64_t end)
         have_run = true;
         ++points;
     };
+    bool ended = false;
     while (br.p < end) {
         if (br.bad || points > kMaxShapePoints)
             return fail();
         if (!br.ub(1)) {
             const uint32_t fl = br.ub(5);
-            if (fl == 0u)
+            if (fl == 0u) {
+                ended = true;
                 break;
+            }
             if (fl & 1u) {
                 const int nb = static_cast<int>(br.ub(5));
                 x = br.sb(nb);
@@ -957,7 +987,7 @@ Shape parse_shape3(std::span<const uint8_t> d, std::size_t q, uint64_t end)
             y = ayi;
         }
     }
-    if (br.bad)
+    if (br.bad || !ended)
         return fail();
     std::vector<ShapeRun> kept;
     for (auto& run : shape.runs) {
@@ -1048,6 +1078,10 @@ bool load_library(std::span<const uint8_t> file, Library& lib, std::string& reas
     }
     const uint64_t n = file_bytes[0] >> 3;
     const uint64_t start = (5u + n * 4u + 7u) / 8u + 4u;
+    if (start > file_bytes.size()) {
+        reason = "the GFX file is cut short";
+        return false;
+    }
     bool broken = false;
     const bool walked = walk_tags(file_bytes, start, file_bytes.size(), [&](uint32_t code, uint64_t at, uint64_t length) {
         const std::size_t q = static_cast<std::size_t>(at);
@@ -1063,7 +1097,7 @@ bool load_library(std::span<const uint8_t> file, Library& lib, std::string& reas
             lib.shapes[id] = parse_shape3(d, q, end);
         } else if (code == 39u) {
             uint32_t id = 0u;
-            if (!read_u16(d, q, id)) {
+            if (length < 4u || !read_u16(d, q, id)) {
                 broken = true;
                 return false;
             }
@@ -1284,15 +1318,29 @@ bool render_icon(std::span<const uint8_t> file,
     bool ok = true;
     double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
     for (const auto& item : items) {
-        const double k = std::sqrt(std::fabs(item.m.sx * item.m.sy - item.m.r0 * item.m.r1));
+        const double det = item.m.sx * item.m.sy - item.m.r0 * item.m.r1;
+        const double k = std::sqrt(std::fabs(det));
+        if (!std::isfinite(k)) {
+            reason = std::string(export_name) + " is too large at that scale";
+            return false;
+        }
         for (const auto& run : item.shape->runs) {
             double hw = line_half_width(*item.shape, run, k, ok);
             if (run.ln) // the paint pass draws a line at least a pixel wide
                 hw = std::max(hw, 0.5 / scale);
+            if (!std::isfinite(hw)) {
+                reason = std::string(export_name) + " is too large at that scale";
+                return false;
+            }
             for (const auto& p : run.pts) {
                 const Point t = transform(item.m, p);
                 const double lo_x = t.x - hw, hi_x = t.x + hw;
                 const double lo_y = t.y - hw, hi_y = t.y + hw;
+                if (!std::isfinite(lo_x) || !std::isfinite(hi_x) || !std::isfinite(lo_y) ||
+                    !std::isfinite(hi_y)) {
+                    reason = std::string(export_name) + " is too large at that scale";
+                    return false;
+                }
                 if (!any) {
                     x0 = lo_x;
                     x1 = hi_x;
@@ -1317,14 +1365,23 @@ bool render_icon(std::span<const uint8_t> file,
     }
     const double span_w = std::ceil((x1 - x0) * scale);
     const double span_h = std::ceil((y1 - y0) * scale);
-    if (!(span_w + pad * 2 <= kMaxIconSide) || !(span_h + pad * 2 <= kMaxIconSide)) {
+    if (!std::isfinite(span_w) || !std::isfinite(span_h) ||
+        !(span_w + pad * 2 <= kMaxIconSide) || !(span_h + pad * 2 <= kMaxIconSide)) {
         reason = std::string(export_name) + " is too large at that scale";
         return false;
     }
     const int32_t w = static_cast<int32_t>(span_w) + pad * 2;
     const int32_t h = static_cast<int32_t>(span_h) + pad * 2;
+    if (w < 1 || h < 1) {
+        reason = std::string(export_name) + " has nothing to draw";
+        return false;
+    }
     const double ox = pad - x0 * scale;
     const double oy = pad - y0 * scale;
+    if (!std::isfinite(ox) || !std::isfinite(oy)) {
+        reason = std::string(export_name) + " is too large at that scale";
+        return false;
+    }
     const std::size_t cells = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
     std::vector<double> acc(cells * 4u, 0.0); // premultiplied
 
