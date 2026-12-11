@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -625,8 +626,10 @@ inline void module_anchor_symbol() noexcept {}
         }
     }
 
+    static std::atomic<std::uint64_t> s_tmp_counter{0u};
+    const std::uint64_t tmp_id = s_tmp_counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
     std::filesystem::path tmp = target;
-    tmp += L".tmp";
+    tmp += ".tmp." + std::to_string(tmp_id);
 
     ec.clear();
     const auto tst = std::filesystem::symlink_status(tmp, ec);
@@ -651,12 +654,25 @@ inline void module_anchor_symbol() noexcept {}
     }
 
 #ifdef _WIN32
-    if (::MoveFileExW(tmp.c_str(), target.c_str(),
-                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-        std::filesystem::remove(tmp, ec);
-        return false;
+    // A concurrent reader without FILE_SHARE_DELETE can briefly deny replacement.
+    for (unsigned attempt = 0u;; ++attempt) {
+        if (::MoveFileExW(tmp.c_str(), target.c_str(),
+                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+            return true;
+        }
+        const DWORD err = ::GetLastError();
+        if (attempt == 8u || (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION)) {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+        const DWORD attrs = ::GetFileAttributesW(target.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            (attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+        ::SwitchToThread();
     }
-    return true;
 #else
     std::filesystem::rename(tmp, target, ec);
     if (ec) {
