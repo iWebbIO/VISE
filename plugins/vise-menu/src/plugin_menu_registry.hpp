@@ -196,6 +196,98 @@ namespace plugin_menu_detail {
 #endif
 }
 
+// Advances `pos` past a JSON string literal starting at `text[pos] == '"'`,
+// respecting `\\` and `\"` escapes. Returns false if unterminated or invalid.
+[[nodiscard]] inline bool skip_json_string(std::string_view text, std::size_t& pos) noexcept {
+    if (pos >= text.size() || text[pos] != '"') {
+        return false;
+    }
+    ++pos;
+    while (pos < text.size()) {
+        const char c = text[pos++];
+        if (c == '\\') {
+            if (pos >= text.size()) {
+                return false;
+            }
+            ++pos;
+        } else if (c == '"') {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Iterates top-level elements of a JSON array slice `[...]`, invoking `fn(obj_slice)`
+// for each top-level `{...}` object element while skipping strings (with escapes),
+// nested arrays, and primitive elements cleanly. Returns false on malformed syntax.
+template <typename Fn>
+[[nodiscard]] inline bool for_each_json_array_object(std::string_view arr,
+                                                     std::size_t max_objects,
+                                                     Fn&& fn) {
+    if (arr.size() < 2u || arr.front() != '[' || arr.back() != ']') {
+        return false;
+    }
+    std::size_t pos = 1u;
+    const std::size_t arr_end = arr.size() - 1u;
+    std::size_t emitted = 0u;
+
+    auto skip_ws = [&]() noexcept {
+        while (pos < arr_end && std::isspace(static_cast<unsigned char>(arr[pos]))) {
+            ++pos;
+        }
+    };
+
+    skip_ws();
+    while (pos < arr_end && emitted < max_objects) {
+        const char c = arr[pos];
+        if (c == '{') {
+            const std::size_t close = menu_settings_detail::find_matching_delim(arr, pos, '{', '}');
+            if (close == std::string_view::npos || close >= arr_end) {
+                return false;
+            }
+            const std::string_view obj = arr.substr(pos, close - pos + 1u);
+            pos = close + 1u;
+            if (fn(obj)) {
+                ++emitted;
+            }
+        } else if (c == '[') {
+            const std::size_t close = menu_settings_detail::find_matching_delim(arr, pos, '[', ']');
+            if (close == std::string_view::npos || close >= arr_end) {
+                return false;
+            }
+            pos = close + 1u;
+        } else if (c == '"') {
+            if (!skip_json_string(arr, pos) || pos > arr_end) {
+                return false;
+            }
+        } else if (c == ',' || c == '}' || c == ']') {
+            return false;
+        } else {
+            while (pos < arr_end && arr[pos] != ',' &&
+                   !std::isspace(static_cast<unsigned char>(arr[pos]))) {
+                if (arr[pos] == '{' || arr[pos] == '}' || arr[pos] == '[' || arr[pos] == ']' ||
+                    arr[pos] == '"') {
+                    return false;
+                }
+                ++pos;
+            }
+        }
+
+        skip_ws();
+        if (pos < arr_end) {
+            if (arr[pos] != ',') {
+                return false;
+            }
+            ++pos;
+            skip_ws();
+            if (pos >= arr_end) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace plugin_menu_detail
 
 // Thread-safe, append-only registry for third-party C++ .asi plugins and
@@ -605,7 +697,8 @@ public:
         }
 
         std::error_code ec;
-        if (!std::filesystem::exists(menu_path, ec) || ec) {
+        const auto st = std::filesystem::symlink_status(menu_path, ec);
+        if (st.type() == std::filesystem::file_type::not_found) {
             if (had_fp || force) {
                 std::lock_guard<std::mutex> lk(mutex_);
                 remove_luau_entries_locked();
@@ -613,6 +706,9 @@ public:
                 last_json_mtime_ = {};
                 last_json_size_ = 0u;
             }
+            return false;
+        }
+        if (ec || std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st)) {
             return false;
         }
 
@@ -628,13 +724,37 @@ public:
             return false;
         }
 
+        const auto open_st = std::filesystem::symlink_status(menu_path, ec);
+        if (ec || std::filesystem::is_symlink(open_st) || !std::filesystem::is_regular_file(open_st)) {
+            return false;
+        }
+
         std::ifstream ifs(menu_path, std::ios::binary);
         if (!ifs) {
             return false;
         }
-        std::ostringstream ss;
-        ss << ifs.rdbuf();
-        const std::string raw = ss.str();
+        constexpr std::size_t kMaxReadBytes = static_cast<std::size_t>(kMaxCustomMenuJsonBytes);
+        std::string raw;
+        raw.reserve(std::min<std::size_t>(static_cast<std::size_t>(fsize), kMaxReadBytes));
+        char chunk[4096];
+        while (ifs) {
+            const std::size_t remaining = (kMaxReadBytes + 1u) - raw.size();
+            const std::size_t to_read = std::min<std::size_t>(sizeof(chunk), remaining);
+            ifs.read(chunk, static_cast<std::streamsize>(to_read));
+            const std::streamsize got = ifs.gcount();
+            if (got > 0) {
+                raw.append(chunk, static_cast<std::size_t>(got));
+                if (raw.size() > kMaxReadBytes) {
+                    return false;
+                }
+            }
+            if (ifs.bad() || (!ifs.eof() && ifs.fail())) {
+                return false;
+            }
+        }
+        if (raw.empty()) {
+            return false;
+        }
 
         std::vector<ParsedJsonMenu> parsed_menus;
         if (!parse_custom_menu_json(raw, parsed_menus)) {
@@ -738,93 +858,79 @@ public:
             return false;
         }
 
-        std::size_t pos = 1u;
-        const std::size_t arr_end = menus_arr.size() - 1u;
-        while (pos < arr_end && out_menus.size() < kMaxExtSubmenus) {
-            while (pos < arr_end && menus_arr[pos] != '{') {
-                ++pos;
-            }
-            if (pos >= arr_end) {
-                break;
-            }
-            const std::size_t close = menu_settings_detail::find_matching_delim(menus_arr, pos, '{', '}');
-            if (close == std::string_view::npos || close >= arr_end) {
-                return false;
-            }
-            const std::string_view mobj = menus_arr.substr(pos, close - pos + 1u);
-            pos = close + 1u;
-
-            std::string raw_id;
-            std::string raw_title;
-            std::string raw_desc;
-            if (!menu_settings_detail::find_json_string(mobj, "id", raw_id) ||
-                !menu_settings_detail::find_json_string(mobj, "title", raw_title)) {
-                continue;
-            }
-            (void)menu_settings_detail::find_json_string(mobj, "description", raw_desc);
-
-            ParsedJsonMenu menu{};
-            menu.id = plugin_menu_detail::sanitize_ext_id(raw_id);
-            menu.title = plugin_menu_detail::sanitize_ext_text(raw_title, 80u);
-            menu.description = plugin_menu_detail::sanitize_ext_text(raw_desc, 240u);
-            if (menu.id.empty() || menu.title.empty()) {
-                continue;
-            }
-
-            std::string_view items_arr;
-            if (menu_settings_detail::find_json_array(mobj, "items", items_arr)) {
-                std::size_t ipos = 1u;
-                const std::size_t iend = items_arr.size() - 1u;
-                while (ipos < iend && menu.items.size() < kMaxExtItems) {
-                    while (ipos < iend && items_arr[ipos] != '{') {
-                        ++ipos;
-                    }
-                    if (ipos >= iend) {
-                        break;
-                    }
-                    const std::size_t iclose =
-                        menu_settings_detail::find_matching_delim(items_arr, ipos, '{', '}');
-                    if (iclose == std::string_view::npos || iclose >= iend) {
-                        break;
-                    }
-                    const std::string_view iobj = items_arr.substr(ipos, iclose - ipos + 1u);
-                    ipos = iclose + 1u;
-
-                    std::string item_label;
-                    if (!menu_settings_detail::find_json_string(iobj, "label", item_label)) {
-                        continue;
-                    }
-                    std::string item_id;
-                    std::string item_desc;
-                    std::string item_type;
-                    (void)menu_settings_detail::find_json_string(iobj, "id", item_id);
-                    (void)menu_settings_detail::find_json_string(iobj, "description", item_desc);
-                    (void)menu_settings_detail::find_json_string(iobj, "type", item_type);
-
-                    ParsedJsonItem item{};
-                    item.label = plugin_menu_detail::sanitize_ext_text(item_label, 80u);
-                    if (item.label.empty()) {
-                        continue;
-                    }
-                    item.id = plugin_menu_detail::sanitize_ext_id(item_id);
-                    if (item.id.empty()) {
-                        item.id = plugin_menu_detail::sanitize_ext_id(item.label);
-                    }
-                    item.description = plugin_menu_detail::sanitize_ext_text(item_desc, 240u);
-                    if (item_type == "toggle") {
-                        item.kind = ExtItemKind::Toggle;
-                        bool bval = false;
-                        if (menu_settings_detail::find_json_bool(iobj, "value", bval)) {
-                            item.initial_value = bval;
-                        }
-                    } else {
-                        item.kind = ExtItemKind::Action;
-                    }
-                    menu.items.push_back(std::move(item));
+        bool items_syntax_ok = true;
+        const bool menus_ok = plugin_menu_detail::for_each_json_array_object(
+            menus_arr,
+            kMaxExtSubmenus,
+            [&](std::string_view mobj) -> bool {
+                std::string raw_id;
+                std::string raw_title;
+                std::string raw_desc;
+                if (!menu_settings_detail::find_json_string(mobj, "id", raw_id) ||
+                    !menu_settings_detail::find_json_string(mobj, "title", raw_title)) {
+                    return false;
                 }
-            }
+                (void)menu_settings_detail::find_json_string(mobj, "description", raw_desc);
 
-            out_menus.push_back(std::move(menu));
+                ParsedJsonMenu menu{};
+                menu.id = plugin_menu_detail::sanitize_ext_id(raw_id);
+                menu.title = plugin_menu_detail::sanitize_ext_text(raw_title, 80u);
+                menu.description = plugin_menu_detail::sanitize_ext_text(raw_desc, 240u);
+                if (menu.id.empty() || menu.title.empty()) {
+                    return false;
+                }
+
+                std::string_view items_arr;
+                if (menu_settings_detail::find_json_array(mobj, "items", items_arr)) {
+                    const bool ok = plugin_menu_detail::for_each_json_array_object(
+                        items_arr,
+                        kMaxExtItems,
+                        [&](std::string_view iobj) -> bool {
+                            std::string item_label;
+                            if (!menu_settings_detail::find_json_string(iobj, "label", item_label)) {
+                                return false;
+                            }
+                            std::string item_id;
+                            std::string item_desc;
+                            std::string item_type;
+                            (void)menu_settings_detail::find_json_string(iobj, "id", item_id);
+                            (void)menu_settings_detail::find_json_string(iobj, "description", item_desc);
+                            (void)menu_settings_detail::find_json_string(iobj, "type", item_type);
+
+                            ParsedJsonItem item{};
+                            item.label = plugin_menu_detail::sanitize_ext_text(item_label, 80u);
+                            if (item.label.empty()) {
+                                return false;
+                            }
+                            item.id = plugin_menu_detail::sanitize_ext_id(item_id);
+                            if (item.id.empty()) {
+                                item.id = plugin_menu_detail::sanitize_ext_id(item.label);
+                            }
+                            item.description = plugin_menu_detail::sanitize_ext_text(item_desc, 240u);
+                            if (item_type == "toggle") {
+                                item.kind = ExtItemKind::Toggle;
+                                bool bval = false;
+                                if (menu_settings_detail::find_json_bool(iobj, "value", bval)) {
+                                    item.initial_value = bval;
+                                }
+                            } else {
+                                item.kind = ExtItemKind::Action;
+                            }
+                            menu.items.push_back(std::move(item));
+                            return true;
+                        });
+                    if (!ok) {
+                        items_syntax_ok = false;
+                        return false;
+                    }
+                }
+
+                out_menus.push_back(std::move(menu));
+                return true;
+            });
+        if (!menus_ok || !items_syntax_ok) {
+            out_menus.clear();
+            return false;
         }
         return true;
     }

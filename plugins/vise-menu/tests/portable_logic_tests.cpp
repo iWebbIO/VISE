@@ -19,6 +19,7 @@
 #include "world_poi_catalog.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -29,7 +30,9 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
+#include <vector>
 
 namespace {
 
@@ -1847,6 +1850,297 @@ void test_hardening_regressions() {
     }
 }
 
+void test_plugin_menu_json_bridge_hardening() {
+    using namespace vise_menu;
+
+    // 1. Oversized (>256 KiB), directory (non-regular), and symlink rejection in sync_json_bridge().
+    {
+        ScopedTempDir tmp("plugin_menu_bridge_hardening");
+        const auto menu_json = tmp.path / "custom_menu.json";
+        const auto cmd_json = tmp.path / "custom_menu_cmd.json";
+
+        PluginMenuRegistry reg;
+        reg.set_json_bridge_paths(menu_json, cmd_json);
+
+        // 1a. Oversized file (> kMaxCustomMenuJsonBytes) is rejected.
+        {
+            const std::string prefix = R"({"menus":[{"id":"big","title":"Big","items":[]}]})";
+            std::string oversized = prefix;
+            oversized.append(static_cast<std::size_t>(kMaxCustomMenuJsonBytes) + 1u - prefix.size(), ' ');
+            CHECK(oversized.size() == static_cast<std::size_t>(kMaxCustomMenuJsonBytes) + 1u);
+            std::ofstream ofs(menu_json, std::ios::binary | std::ios::trunc);
+            ofs.write(oversized.data(), static_cast<std::streamsize>(oversized.size()));
+        }
+        CHECK(!reg.sync_json_bridge(true));
+        CHECK(reg.submenu_count() == 0u);
+
+        // 1b. Non-regular file (directory at menu_json path) is rejected.
+        {
+            const auto dir_as_file = tmp.path / "menu_dir.json";
+            std::error_code ec;
+            std::filesystem::create_directory(dir_as_file, ec);
+            CHECK(!ec);
+            reg.set_json_bridge_paths(dir_as_file, cmd_json);
+            CHECK(!reg.sync_json_bridge(true));
+            CHECK(reg.submenu_count() == 0u);
+        }
+
+        // 1c. Symlink at menu_json path is rejected.
+        {
+            const auto real_file = tmp.path / "real_menu.json";
+            {
+                std::ofstream ofs(real_file, std::ios::binary | std::ios::trunc);
+                ofs << R"({"menus":[{"id":"real","title":"Real","items":[]}]})";
+            }
+            const auto link_file = tmp.path / "link_menu.json";
+            std::error_code ec;
+            std::filesystem::create_symlink(real_file, link_file, ec);
+#ifndef _WIN32
+            CHECK(!ec);
+#endif
+            if (!ec) {
+                reg.set_json_bridge_paths(link_file, cmd_json);
+                CHECK(!reg.sync_json_bridge(true));
+                CHECK(reg.submenu_count() == 0u);
+            }
+        }
+    }
+
+    // 2. String-aware array/object scanning with braces, brackets, and escaped quotes in strings.
+    {
+        const std::string tricky_json = R"({
+            "menus": [
+                "ignore {not_an_object} [v0] \"quoted\"",
+                [{"id": "nested_skip", "title": "Nested Skip"}],
+                {
+                    "id": "tricky_mod",
+                    "title": "Spawn {Car} [v2] \"GT\"",
+                    "description": "Menu {desc} with [brackets] and \"quotes\"",
+                    "items": [
+                        "skip {fake_item} \"quoted\"",
+                        [{"label": "nested_item_skip"}],
+                        {
+                            "id": "boost_gt",
+                            "label": "Boost {Nitro} [x2] \"Max\"",
+                            "description": "Use {key} [F5] \"now\"",
+                            "type": "action"
+                        },
+                        {
+                            "id": "drift_tog",
+                            "label": "Drift [Pro] \"Mode\"",
+                            "type": "toggle",
+                            "value": true
+                        }
+                    ]
+                }
+            ]
+        })";
+
+        std::vector<PluginMenuRegistry::ParsedJsonMenu> parsed;
+        CHECK(PluginMenuRegistry::parse_custom_menu_json(tricky_json, parsed));
+        CHECK(parsed.size() == 1u);
+        if (parsed.size() == 1u) {
+            CHECK(parsed[0].id == "tricky_mod");
+            CHECK(parsed[0].title == "Spawn {Car} [v2] \"GT\"");
+            CHECK(parsed[0].description == "Menu {desc} with [brackets] and \"quotes\"");
+            CHECK(parsed[0].items.size() == 2u);
+            if (parsed[0].items.size() == 2u) {
+                CHECK(parsed[0].items[0].id == "boost_gt");
+                CHECK(parsed[0].items[0].label == "Boost {Nitro} [x2] \"Max\"");
+                CHECK(parsed[0].items[0].description == "Use {key} [F5] \"now\"");
+                CHECK(parsed[0].items[0].kind == ExtItemKind::Action);
+                CHECK(parsed[0].items[1].id == "drift_tog");
+                CHECK(parsed[0].items[1].label == "Drift [Pro] \"Mode\"");
+                CHECK(parsed[0].items[1].kind == ExtItemKind::Toggle);
+                CHECK(parsed[0].items[1].initial_value);
+            }
+        }
+
+        // Malformed arrays (unterminated string, unclosed object) must fail cleanly.
+        std::vector<PluginMenuRegistry::ParsedJsonMenu> bad;
+        CHECK(!PluginMenuRegistry::parse_custom_menu_json(
+            R"({"menus": ["unterminated {string]})", bad));
+        CHECK(!PluginMenuRegistry::parse_custom_menu_json(
+            R"({"menus": [{"id":"a","title":"A","items":[{"label":"B"}]}]})" + std::string("x"), bad));
+        CHECK(!PluginMenuRegistry::parse_custom_menu_json(
+            R"({"menus": [{"id":"a","title":"A","items":[{"label":"unclosed"}}]})", bad));
+    }
+
+    // 3. Menu without "description" must NOT steal nested item or nested object "description".
+    {
+        const std::string no_menu_desc_json = R"({
+            "menus": [
+                {
+                    "id": "no_desc_menu",
+                    "title": "No Desc Menu",
+                    "meta": {"description": "Nested meta description"},
+                    "items": [
+                        {
+                            "id": "first_item",
+                            "label": "First Item",
+                            "description": "Item only description",
+                            "type": "action"
+                        }
+                    ]
+                }
+            ]
+        })";
+
+        std::vector<PluginMenuRegistry::ParsedJsonMenu> parsed;
+        CHECK(PluginMenuRegistry::parse_custom_menu_json(no_menu_desc_json, parsed));
+        CHECK(parsed.size() == 1u);
+        if (parsed.size() == 1u) {
+            CHECK(parsed[0].id == "no_desc_menu");
+            CHECK(parsed[0].description.empty());
+            CHECK(parsed[0].items.size() == 1u);
+            if (parsed[0].items.size() == 1u) {
+                CHECK(parsed[0].items[0].description == "Item only description");
+            }
+        }
+
+        ScopedTempDir tmp("plugin_menu_no_desc");
+        const auto menu_json = tmp.path / "custom_menu.json";
+        const auto cmd_json = tmp.path / "custom_menu_cmd.json";
+        {
+            std::ofstream ofs(menu_json, std::ios::binary | std::ios::trunc);
+            ofs << no_menu_desc_json;
+        }
+        PluginMenuRegistry reg;
+        reg.set_json_bridge_paths(menu_json, cmd_json);
+        CHECK(reg.sync_json_bridge(true));
+        const auto sub = reg.find_submenu("no_desc_menu");
+        CHECK(sub.has_value());
+        if (sub.has_value()) {
+            CHECK(sub->description != "Item only description");
+            CHECK(sub->description != "Nested meta description");
+        }
+        const auto items = reg.snapshot_items("no_desc_menu");
+        CHECK(items.size() == 1u && items[0].description == "Item only description");
+    }
+
+    // 4. Concurrent invoke_action() / invoke_toggle() serialize seq monotonically and atomically.
+    {
+        ScopedTempDir tmp("plugin_menu_concurrent_cmd");
+        const auto menu_json = tmp.path / "custom_menu.json";
+        const auto cmd_json = tmp.path / "custom_menu_cmd.json";
+        {
+            std::ofstream ofs(menu_json, std::ios::binary | std::ios::trunc);
+            ofs << R"({
+                "menus": [
+                    {
+                        "id": "conc_demo",
+                        "title": "Concurrency Demo",
+                        "items": [
+                            {"id": "act_one", "label": "Action One", "type": "action"},
+                            {"id": "tog_one", "label": "Toggle One", "type": "toggle", "value": false}
+                        ]
+                    }
+                ]
+            })";
+        }
+
+        PluginMenuRegistry reg;
+        reg.set_json_bridge_paths(menu_json, cmd_json);
+        CHECK(reg.sync_json_bridge(true));
+        const auto items = reg.snapshot_items("conc_demo");
+        CHECK(items.size() == 2u);
+        if (items.size() == 2u) {
+            const vise_menu_ext_handle_t act_h = items[0].handle;
+            const vise_menu_ext_handle_t tog_h = items[1].handle;
+
+            constexpr int kThreads = 4;
+            constexpr int kItersPerThread = 25;
+            constexpr int kExpectedTotalSeq = kThreads * kItersPerThread * 2;
+
+            std::atomic<bool> done{false};
+            std::atomic<bool> reader_ok{true};
+            std::atomic<int> invoke_failures{0};
+
+            auto trim_ws = [](std::string_view sv) -> std::string_view {
+                while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+                    sv.remove_prefix(1u);
+                }
+                while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+                    sv.remove_suffix(1u);
+                }
+                return sv;
+            };
+
+            std::thread reader([&]() {
+                double last_seq = 0.0;
+                while (!done.load(std::memory_order_acquire)) {
+                    std::ifstream ifs(cmd_json, std::ios::binary);
+                    if (!ifs) {
+                        continue;
+                    }
+                    std::string content((std::istreambuf_iterator<char>(ifs)),
+                                        std::istreambuf_iterator<char>());
+                    const std::string_view trimmed = trim_ws(content);
+                    if (trimmed.empty()) {
+                        continue;
+                    }
+                    double seq = 0.0;
+                    std::string menu_id;
+                    if (!menu_settings_detail::find_json_number(trimmed, "seq", seq) ||
+                        !menu_settings_detail::find_json_string(trimmed, "menu_id", menu_id) ||
+                        menu_id != "conc_demo" ||
+                        seq < last_seq) {
+                        reader_ok.store(false, std::memory_order_release);
+                        break;
+                    }
+                    last_seq = seq;
+                }
+            });
+
+            std::vector<std::thread> workers;
+            workers.reserve(static_cast<std::size_t>(kThreads));
+            for (int t = 0; t < kThreads; ++t) {
+                workers.emplace_back([&, t]() {
+                    for (int i = 0; i < kItersPerThread; ++i) {
+                        if (!reg.invoke_action(act_h)) {
+                            invoke_failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (!reg.invoke_toggle(tog_h, ((t + i) % 2) == 0)) {
+                            invoke_failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+            for (auto& w : workers) {
+                w.join();
+            }
+            done.store(true, std::memory_order_release);
+            reader.join();
+
+            CHECK(invoke_failures.load() == 0);
+            CHECK(reader_ok.load());
+
+            std::ifstream ifs(cmd_json, std::ios::binary);
+            CHECK(static_cast<bool>(ifs));
+            const std::string final_content((std::istreambuf_iterator<char>(ifs)),
+                                            std::istreambuf_iterator<char>());
+            const std::string_view final_trimmed = trim_ws(final_content);
+            double final_seq = 0.0;
+            std::string final_menu_id;
+            CHECK(menu_settings_detail::find_json_number(final_trimmed, "seq", final_seq));
+            CHECK(menu_settings_detail::find_json_string(final_trimmed, "menu_id", final_menu_id));
+            CHECK(final_menu_id == "conc_demo");
+            CHECK(static_cast<int>(final_seq) == kExpectedTotalSeq);
+
+            // Ensure no stray temp files were left behind after concurrent atomic writes.
+            std::error_code ec;
+            std::size_t leftover_tmps = 0u;
+            for (const auto& entry : std::filesystem::directory_iterator(tmp.path, ec)) {
+                const auto name = entry.path().filename().string();
+                if (name.find(".tmp") != std::string::npos) {
+                    ++leftover_tmps;
+                }
+            }
+            CHECK(!ec && leftover_tmps == 0u);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1872,11 +2166,12 @@ int main() {
     test_world_poi_and_scenario_catalogs_portable();
     test_plugin_menu_registry();
     test_hardening_regressions();
+    test_plugin_menu_json_bridge_hardening();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::printf("vise_menu_portable_tests: PASS (22/22 suites)\n");
+    std::printf("vise_menu_portable_tests: PASS (23/23 suites)\n");
     return EXIT_SUCCESS;
 }

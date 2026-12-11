@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -592,8 +593,11 @@ inline void module_anchor_symbol() noexcept {}
         }
     }
 
+    static std::atomic<std::uint64_t> s_tmp_counter{0u};
+    const std::uint64_t tmp_id = s_tmp_counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
     std::filesystem::path tmp = target;
-    tmp += L".tmp";
+    tmp += L".tmp.";
+    tmp += std::to_string(tmp_id);
 
     ec.clear();
     const auto tst = std::filesystem::symlink_status(tmp, ec);
