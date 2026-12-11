@@ -145,8 +145,13 @@ std::unique_lock<std::mutex> PluginManager::lock_dispatch() const
 
 bool PluginManager::matches_filename(const std::filesystem::path& path, std::string_view utf8)
 {
+#ifdef _WIN32
     const auto* begin = reinterpret_cast<const char8_t*>(utf8.data());
-    return same_name(path.filename(), std::filesystem::path(std::u8string_view(begin, utf8.size())));
+    return ascii_lower(path.filename().u8string()) ==
+           ascii_lower(std::u8string(begin, utf8.size()));
+#else
+    return path.filename().native() == utf8;
+#endif
 }
 
 std::optional<PluginManager::FileStamp> PluginManager::file_stamp(const std::filesystem::path& path)
@@ -507,7 +512,7 @@ PluginManager::Counts PluginManager::counts() const
             ++result.loaded;
         else
             ++result.failed;
-        if (plugin.generation && !plugin.protected_bridge)
+        if (!plugin.protected_bridge)
             ++result.reloadable;
     }
     return result;
@@ -531,6 +536,7 @@ std::vector<std::string> PluginManager::loaded_names() const
 
 std::vector<std::string> PluginManager::plain_names() const
 {
+    const auto lock = lock_dispatch();
     std::vector<std::string> names;
     for (const auto& plugin : plugins_) {
         if (plugin.plain)

@@ -117,8 +117,10 @@ PluginBinary inspect(BinaryFile& file)
         offset += sizeof(section);
     }
     const auto read_rva = [&](uint64_t rva, auto& value) {
-        if (rva < pe.OptionalHeader.SizeOfHeaders)
-            return file.read(rva, value);
+        if (rva < pe.OptionalHeader.SizeOfHeaders) {
+            return sizeof(value) <= pe.OptionalHeader.SizeOfHeaders - rva &&
+                   file.read(rva, value);
+        }
         for (const auto& section : sections) {
             if (rva < section.VirtualAddress)
                 continue;
@@ -127,6 +129,18 @@ PluginBinary inspect(BinaryFile& file)
                 return file.read(section.PointerToRawData + delta, value);
         }
         return false;
+    };
+    const auto read_rva_cstr_prefix = [&](uint64_t rva, char (&out)[sizeof(entry_name)]) {
+        std::memset(out, 0, sizeof(out));
+        for (std::size_t i = 0; i < sizeof(out); ++i) {
+            char ch = '\0';
+            if (!read_rva(rva + i, ch))
+                return false;
+            out[i] = ch;
+            if (ch == '\0')
+                return true;
+        }
+        return true;
     };
 
     IMAGE_EXPORT_DIRECTORY table{};
@@ -140,7 +154,7 @@ PluginBinary inspect(BinaryFile& file)
         DWORD name_rva = 0;
         char name[sizeof(entry_name)]{};
         if (!read_rva(table.AddressOfNames + mid * sizeof(name_rva), name_rva) ||
-            !read_rva(name_rva, name)) {
+            !read_rva_cstr_prefix(name_rva, name)) {
             return PluginBinary::invalid;
         }
         const int order = std::strncmp(name, entry_name, sizeof(name));
@@ -168,11 +182,14 @@ PluginBinary inspect(BinaryFile& file)
     // Use the loader's dynamic tables so stripped files without section headers work.
     std::vector<Elf64_Phdr> segments(elf.e_phnum);
     Elf64_Phdr dynamic{};
+    bool has_dynamic = false;
     for (std::size_t i = 0; i < segments.size(); ++i) {
         if (!file.read(elf.e_phoff + i * sizeof(Elf64_Phdr), segments[i]))
             return PluginBinary::invalid;
-        if (segments[i].p_type == PT_DYNAMIC)
+        if (segments[i].p_type == PT_DYNAMIC) {
             dynamic = segments[i];
+            has_dynamic = true;
+        }
     }
     const auto to_offset = [&](uint64_t addr) -> std::optional<uint64_t> {
         for (const auto& segment : segments) {
@@ -185,9 +202,11 @@ PluginBinary inspect(BinaryFile& file)
         return std::nullopt;
     };
 
-    if (dynamic.p_offset > file.size() || dynamic.p_filesz > file.size() - dynamic.p_offset)
+    if (!has_dynamic || dynamic.p_offset > file.size() ||
+        dynamic.p_filesz > file.size() - dynamic.p_offset) {
         return PluginBinary::invalid;
-    uint64_t symtab = 0, strtab = 0, strsize = 0, sysv_hash = 0, gnu_hash = 0;
+    }
+    uint64_t symtab = 0, strtab = 0, strsize = 0, syment = 0, sysv_hash = 0, gnu_hash = 0;
     for (uint64_t pos = 0; pos < dynamic.p_filesz / sizeof(Elf64_Dyn); ++pos) {
         Elf64_Dyn entry{};
         if (!file.read(dynamic.p_offset + pos * sizeof(entry), entry))
@@ -198,6 +217,7 @@ PluginBinary inspect(BinaryFile& file)
         case DT_SYMTAB: symtab = entry.d_un.d_ptr; break;
         case DT_STRTAB: strtab = entry.d_un.d_ptr; break;
         case DT_STRSZ: strsize = entry.d_un.d_val; break;
+        case DT_SYMENT: syment = entry.d_un.d_val; break;
         case DT_HASH: sysv_hash = entry.d_un.d_ptr; break;
         case DT_GNU_HASH: gnu_hash = entry.d_un.d_ptr; break;
         default: break;
@@ -205,13 +225,17 @@ PluginBinary inspect(BinaryFile& file)
     }
     const auto symbols = to_offset(symtab);
     const auto strings = to_offset(strtab);
-    if (symtab == 0 || strtab == 0 || !symbols || !strings || strsize > file.size() - *strings)
+    if (symtab == 0 || strtab == 0 || !symbols || !strings ||
+        strsize > file.size() - *strings ||
+        (syment != 0 && syment != sizeof(Elf64_Sym))) {
         return PluginBinary::invalid;
+    }
+    const uint64_t max_symbols = (file.size() - *symbols) / sizeof(Elf64_Sym);
 
     const auto matches = [&](uint32_t index) {
         Elf64_Sym symbol{};
         char name[sizeof(entry_name)]{};
-        if (index >= (file.size() - *symbols) / sizeof(symbol) ||
+        if (uint64_t{index} >= max_symbols ||
             !file.read(*symbols + uint64_t{index} * sizeof(symbol), symbol) ||
             symbol.st_shndx == SHN_UNDEF || symbol.st_name >= strsize ||
             sizeof(name) > strsize - symbol.st_name) {
@@ -228,12 +252,19 @@ PluginBinary inspect(BinaryFile& file)
     if (gnu_hash != 0) {
         const auto base = to_offset(gnu_hash);
         std::array<uint32_t, 4> header{};
-        if (!base || !file.read(*base, header) || header[0] == 0)
+        if (!base || !file.read(*base, header) || header[0] == 0 || header[2] == 0)
             return PluginBinary::invalid;
         const auto [bucket_count, first_symbol, bloom_count, bloom_shift] = header;
         static_cast<void>(bloom_shift);
-        const auto buckets = *base + sizeof(header) + uint64_t{bloom_count} * sizeof(Elf64_Addr);
-        const auto chains = buckets + uint64_t{bucket_count} * sizeof(uint32_t);
+        const uint64_t remaining_after_header = file.size() - *base - sizeof(header);
+        const uint64_t bloom_bytes = uint64_t{bloom_count} * sizeof(Elf64_Addr);
+        const uint64_t bucket_bytes = uint64_t{bucket_count} * sizeof(uint32_t);
+        if (bloom_bytes > remaining_after_header ||
+            bucket_bytes > remaining_after_header - bloom_bytes) {
+            return PluginBinary::invalid;
+        }
+        const auto buckets = *base + sizeof(header) + bloom_bytes;
+        const auto chains = buckets + bucket_bytes;
         uint32_t hash = 5381;
         for (const char ch : entry_name) {
             if (ch != '\0')
@@ -244,9 +275,9 @@ PluginBinary inspect(BinaryFile& file)
             return PluginBinary::invalid;
         if (index == 0)
             return PluginBinary::plain;
-        if (index < first_symbol)
+        if (index < first_symbol || uint64_t{index} >= max_symbols)
             return PluginBinary::invalid;
-        for (; index < std::numeric_limits<uint32_t>::max(); ++index) {
+        for (; uint64_t{index} < max_symbols; ++index) {
             uint32_t value = 0;
             if (!file.read(chains + uint64_t{index - first_symbol} * sizeof(value), value))
                 return PluginBinary::invalid;
@@ -254,6 +285,8 @@ PluginBinary inspect(BinaryFile& file)
                 return PluginBinary::sdk;
             if ((value & 1u) != 0)
                 return PluginBinary::plain;
+            if (index == std::numeric_limits<uint32_t>::max())
+                break;
         }
         return PluginBinary::invalid;
     }
@@ -261,7 +294,10 @@ PluginBinary inspect(BinaryFile& file)
     const auto base = to_offset(sysv_hash);
     std::array<uint32_t, 2> header{};
     if (sysv_hash == 0 || !base || !file.read(*base, header) ||
-        header[1] > (file.size() - *symbols) / sizeof(Elf64_Sym)) {
+        header[0] == 0 || header[1] == 0 ||
+        header[1] > max_symbols ||
+        (uint64_t{header[0]} + uint64_t{header[1]}) * sizeof(uint32_t) >
+            file.size() - *base - sizeof(header)) {
         return PluginBinary::invalid;
     }
     for (uint32_t i = 1; i < header[1]; ++i) {

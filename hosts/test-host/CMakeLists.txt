@@ -378,7 +378,7 @@ constexpr auto reload_fault = u8R"vise($<TARGET_FILE:vise_reload_fault_fixture>)
         add_dependencies(vise_plugin_manager_tests
             vise_reload_old_fixture vise_reload_new_fixture vise_reload_fault_fixture vise_rejected_fixture
         )
-        foreach(scenario IN ITEMS swap settle recovery)
+        foreach(scenario IN ITEMS swap settle recovery hardening)
             add_test(NAME vise.offline.plugin_reload.${scenario}
                      COMMAND vise_plugin_manager_tests ${scenario})
             set_tests_properties(vise.offline.plugin_reload.${scenario} PROPERTIES TIMEOUT 15)
