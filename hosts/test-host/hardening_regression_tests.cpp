@@ -2,8 +2,10 @@
 #include <vise/core_config.hpp>
 #include <vise/fiber_scheduler.hpp>
 #include <vise/offline_core.hpp>
-
 #include <vise/offline_module.hpp>
+#include <vise/overlay_asset_validation.hpp>
+
+#include <limits>
 
 #include <array>
 #include <cstddef>
@@ -226,6 +228,55 @@ bool test_code_locator_full_u32_range_merge_no_truncation()
     return true;
 }
 
+bool test_overlay_live_canvas_and_rect_validation()
+{
+    // Live canvas dimensions: boundaries and overflow rejection.
+    CHECK(!vise::core::validate_live_canvas_dimensions(0u, 16u));
+    CHECK(!vise::core::validate_live_canvas_dimensions(16u, 0u));
+    CHECK(vise::core::validate_live_canvas_dimensions(1u, 1u));
+    CHECK(vise::core::validate_live_canvas_dimensions(1024u, 1024u));
+    CHECK(!vise::core::validate_live_canvas_dimensions(1025u, 1u));
+    CHECK(!vise::core::validate_live_canvas_dimensions(1u, 1025u));
+    CHECK(!vise::core::validate_live_canvas_dimensions(
+        (std::numeric_limits<uint32_t>::max)(), 1u));
+
+    // Live canvas update: tight stride, padded stride, last-row exact bytes, and bounds errors.
+    uint32_t eff_stride = 0u;
+    CHECK(vise::core::validate_live_canvas_update(16u, 8u, 16u * 8u * 4u, 0u, eff_stride));
+    CHECK(eff_stride == 64u);
+
+    // Padded stride: 7 rows * 128 + final tight row (64) = 960 bytes.
+    CHECK(vise::core::validate_live_canvas_update(16u, 8u, 7u * 128u + 64u, 128u, eff_stride));
+    CHECK(eff_stride == 128u);
+    CHECK(!vise::core::validate_live_canvas_update(16u, 8u, 7u * 128u + 63u, 128u, eff_stride));
+    CHECK(eff_stride == 0u);
+
+    // Height == 1 with padded stride still requires only tight_row bytes.
+    CHECK(vise::core::validate_live_canvas_update(4u, 1u, 16u, 64u, eff_stride));
+    CHECK(eff_stride == 64u);
+
+    // Stride smaller than tight row or larger than max stride is rejected.
+    CHECK(!vise::core::validate_live_canvas_update(16u, 8u, 16u * 8u * 4u, 60u, eff_stride));
+    CHECK(!vise::core::validate_live_canvas_update(
+        16u, 8u, 1024u * 1024u, vise::core::kMaxLiveCanvasDim * 16u + 4u, eff_stride));
+    CHECK(!vise::core::validate_live_canvas_update(0u, 8u, 1024u, 0u, eff_stride));
+
+    // Normalized rect validation: valid rects vs off-screen edge & NaN/Inf.
+    const float nan_f = std::numeric_limits<float>::quiet_NaN();
+    const float inf_f = std::numeric_limits<float>::infinity();
+    CHECK(vise::core::validate_normalized_rect(0.0f, 0.0f, 1.0f, 1.0f));
+    CHECK(vise::core::validate_normalized_rect(0.775f, 0.445f, 0.175f, 0.485f));
+    CHECK(!vise::core::validate_normalized_rect(1.0f, 0.0f, 0.00005f, 0.5f));
+    CHECK(!vise::core::validate_normalized_rect(0.0f, 1.0f, 0.5f, 0.00005f));
+    CHECK(!vise::core::validate_normalized_rect(-0.01f, 0.0f, 0.5f, 0.5f));
+    CHECK(!vise::core::validate_normalized_rect(0.0f, 0.0f, 0.0f, 0.5f));
+    CHECK(!vise::core::validate_normalized_rect(0.0f, 0.0f, 0.5f, -0.1f));
+    CHECK(!vise::core::validate_normalized_rect(0.8f, 0.0f, 0.3f, 0.5f));
+    CHECK(!vise::core::validate_normalized_rect(nan_f, 0.0f, 0.5f, 0.5f));
+    CHECK(!vise::core::validate_normalized_rect(0.0f, inf_f, 0.5f, 0.5f));
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -239,6 +290,8 @@ int main()
     if (!test_nested_fiber_cancel_and_clear_running_outer())
         return 1;
     if (!test_code_locator_full_u32_range_merge_no_truncation())
+        return 1;
+    if (!test_overlay_live_canvas_and_rect_validation())
         return 1;
     return 0;
 }

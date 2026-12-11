@@ -7265,6 +7265,170 @@ bool phone_canvas_tests()
         host.plugin.stop();
     }
 
+    // Part 3: Shutdown/detach canvas cleanup, legacy GameUI ABI compatibility,
+    // clip-rect & draw bounds validation, and phone_app.luau NaN/non-selectable hardening.
+    {
+        ui.canvases.clear();
+        ui.destroy_calls = 0u;
+        ui.draw_canvas_calls = 0u;
+        ui.rect_outline_calls = 0u;
+        ui.clip_depth = 0;
+
+        // 3a: Canvas auto-destroy on plugin shutdown (without prior set_ui_bridge(nullptr)).
+        {
+            Host host;
+            CHECK(host.start());
+            CHECK(host.set_ui_bridge(&ui_bridge) == VISE_OK);
+            CHECK(host.queue(R"lua(
+                local cid = vise.ui.canvas_create(8, 8)
+                assert(cid ~= nil)
+                vise.ui.on_hud(function()
+                    -- Non-positive canvas_draw dimensions must return false without calling bridge.
+                    assert(vise.ui.canvas_draw(cid, 0, 0, 0, 10) == false)
+                    assert(vise.ui.canvas_draw(cid, 0, 0, 10, -4) == false)
+                    -- Non-positive draw_rect_outline dimensions must no-op without calling bridge.
+                    vise.ui.draw_rect_outline(0, 0, -5, 10, 1, 1, 1, 1)
+                    vise.ui.draw_rect_outline(0, 0, 10, 0, 1, 1, 1, 1)
+                    -- Negative clip_rect dimensions must error without pushing onto the clip stack.
+                    local ok_w = pcall(vise.ui.push_clip_rect, 0, 0, -1, 10)
+                    local ok_h = pcall(vise.ui.push_clip_rect, 0, 0, 10, -1)
+                    assert(ok_w == false and ok_h == false)
+                end)
+                vise.log("canvas_part3a_ok")
+            )lua") == VISE_OK);
+            CHECK(host.core.dispatch(0.016) == VISE_OK);
+            CHECK(host.logs.last_info() == "canvas_part3a_ok");
+            CHECK(ui.canvases.size() == 1u);
+
+            CHECK(host.dispatch_ui(0) == VISE_OK);
+            CHECK(host.logs.ui_failures == 0u);
+            CHECK(ui.draw_canvas_calls == 0u);
+            CHECK(ui.rect_outline_calls == 0u);
+            CHECK(ui.clip_depth == 0);
+
+            // Stopping the plugin directly while ui_bridge is still bound must destroy owned canvases.
+            host.plugin.stop();
+            CHECK(ui.canvases.empty());
+            CHECK(ui.destroy_calls == 1u);
+        }
+
+        // 3b: Canvas auto-destroy on set_ui_bridge(nullptr) + legacy vise_gameui_api_v1 ABI size.
+        {
+            ui.canvases.clear();
+            ui.destroy_calls = 0u;
+
+            vise_gameui_api_v1 legacy_gameui = gameui_api;
+            legacy_gameui.size = static_cast<uint32_t>(offsetof(vise_gameui_api_v1, phone_is_open));
+
+            Host host;
+            CHECK(host.start());
+            CHECK(host.set_ui_bridge(&ui_bridge) == VISE_OK);
+            CHECK(host.set_gameui_bridge(&legacy_gameui) == VISE_OK);
+            CHECK(host.queue(R"lua(
+                assert(vise.gameui.phone.is_open() == false)
+                local rx = vise.gameui.phone.screen_rect()
+                assert(rx == nil)
+                local ok_set = vise.gameui.phone.set_screen_rect(0.7, 0.4, 0.2, 0.5)
+                assert(ok_set == false)
+                local cid = vise.ui.canvas_create(8, 8)
+                assert(cid ~= nil)
+                vise.log("canvas_part3b_ok")
+            )lua") == VISE_OK);
+            CHECK(host.core.dispatch(0.016) == VISE_OK);
+            CHECK(host.logs.last_info() == "canvas_part3b_ok");
+            CHECK(ui.canvases.size() == 1u);
+
+            // Detaching the UI bridge must destroy owned canvases before clearing the bridge.
+            CHECK(host.set_ui_bridge(nullptr) == VISE_OK);
+            CHECK(ui.canvases.empty());
+            CHECK(ui.destroy_calls == 1u);
+
+            CHECK(host.set_gameui_bridge(nullptr) == VISE_OK);
+            host.plugin.stop();
+        }
+
+        // 3c: phone_app.luau NaN canvas/drawing guards and non-selectable row activation safety.
+        {
+            TempDir dir("phone-app-hardening");
+            CHECK(!dir.path.empty());
+            std::error_code ec;
+            std::filesystem::create_directories(dir.path / "lib", ec);
+            CHECK(!ec);
+            std::string phone_app_src;
+            CHECK(read_file_text(
+                std::filesystem::path(luau_examples_dir).parent_path() / "lib" / "phone_app.luau",
+                phone_app_src));
+            CHECK(dir.write("lib/phone_app.luau", phone_app_src));
+            CHECK(dir.write("hardening.luau", R"lua(
+                local PhoneApp = require("phone_app")
+                local nan = 0 / 0
+
+                -- NaN dimensions return nil instead of throwing a Luau arg error.
+                assert(PhoneApp.create_canvas(nan, 16) == nil)
+                assert(PhoneApp.create_canvas(16, nan) == nil)
+
+                local c = PhoneApp.create_canvas(8, 8)
+                assert(c ~= nil and c:is_valid())
+                -- NaN coordinates/sizes safely no-op without buffer out-of-bounds errors.
+                c:set_pixel(nan, 0, 255, 0, 0, 255)
+                c:set_pixel(0, nan, 255, 0, 0, 255)
+                c:fill_rect(nan, 0, 4, 4, 255, 0, 0, 255)
+                c:fill_rect(0, 0, nan, 4, 255, 0, 0, 255)
+                assert(c:present() == true)
+
+                -- Header-only app must not activate a non-selectable row.
+                local header_called = false
+                local readonly_app = PhoneApp.create_app({
+                    id = "readonly",
+                    title = "Info Only",
+                    rows = {
+                        {
+                            kind = "header",
+                            label = "Status",
+                            on_select = function()
+                                header_called = true
+                            end,
+                        },
+                        { kind = "info", label = "Offline" },
+                    },
+                })
+                readonly_app:move_selection(1)
+                readonly_app:move_selection(nan)
+                readonly_app:activate_selected()
+                assert(header_called == false)
+
+                -- NaN / fractional delta must not corrupt choice index.
+                local choice_app = PhoneApp.create_app({
+                    id = "choice",
+                    title = "Choices",
+                    rows = {
+                        { kind = "choice", label = "Mode", choices = { "A", "B", "C" }, value = 1 },
+                    },
+                })
+                choice_app:adjust_selected(nan)
+                assert(choice_app.rows[1].value == 1)
+                choice_app:adjust_selected(0.5)
+                assert(choice_app.rows[1].value == 1)
+                choice_app:adjust_selected(1)
+                assert(choice_app.rows[1].value == 2)
+
+                assert(c:destroy() == true)
+                vise.log("phone_app_hardening_ok")
+            )lua"));
+
+            Host host;
+            CHECK(host.start());
+            CHECK(host.set_ui_bridge(&ui_bridge) == VISE_OK);
+            CHECK(host.watch(dir.path) == VISE_OK);
+            CHECK(host.core.dispatch(0.0) == VISE_OK);
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+            CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+            CHECK(host.logs.last_info() == "phone_app_hardening_ok");
+            CHECK(ui.canvases.empty());
+            host.plugin.stop();
+        }
+    }
+
     return true;
 }
 

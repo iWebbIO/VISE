@@ -1078,6 +1078,10 @@ void Dx12ImGuiOverlay::uninstall() noexcept
 
     unhook_wndproc();
     shutdown_renderer();
+    {
+        std::lock_guard<std::mutex> lock(canvas_mutex_);
+        canvases_.clear();
+    }
 
     target_swap_chain_ = nullptr;
     target_command_queue_ = nullptr;
@@ -1655,9 +1659,21 @@ uint32_t Dx12ImGuiOverlay::create_canvas(uint32_t width, uint32_t height)
     std::lock_guard<std::mutex> lock(canvas_mutex_);
     if (canvases_.size() >= kMaxLiveCanvases)
         return 0u;
-    uint32_t id = next_canvas_id_++;
-    if (id == 0u)
+    uint32_t id = 0u;
+    for (;;) {
         id = next_canvas_id_++;
+        if (id == 0u)
+            continue;
+        bool in_use = false;
+        for (const LiveCanvas& existing : canvases_) {
+            if (existing.id == id) {
+                in_use = true;
+                break;
+            }
+        }
+        if (!in_use)
+            break;
+    }
     LiveCanvas canvas{};
     canvas.id = id;
     canvas.width = width;
@@ -1888,7 +1904,7 @@ void Dx12ImGuiOverlay::destroy_canvas(uint32_t canvas_id)
             retired.upload_mapped = it->upload_mapped;
             retired.srv_cpu = it->srv_cpu;
             retired.srv_gpu = it->srv_gpu;
-            retired.retire_fence = next_fence_value_ + 1u;
+            retired.retire_fence = next_fence_value_.load(std::memory_order_acquire) + 1u;
             retired_canvases_.push_back(std::move(retired));
         }
         canvases_.erase(it);
@@ -1937,7 +1953,7 @@ void Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
 
         const std::size_t tight_row = static_cast<std::size_t>(canvas.width) * 4u;
         const std::size_t dst_pitch = static_cast<std::size_t>(canvas.footprint.Footprint.RowPitch);
-        uint8_t* dst_ptr = canvas.upload_mapped[frame_slot];
+        uint8_t* dst_ptr = canvas.upload_mapped[frame_slot] + static_cast<std::size_t>(canvas.footprint.Offset);
         for (uint32_t row = 0u; row < canvas.height; ++row) {
             std::memcpy(dst_ptr + static_cast<std::size_t>(row) * dst_pitch,
                         canvas.staging.data() + static_cast<std::size_t>(row) * tight_row,
@@ -2079,7 +2095,8 @@ void Dx12ImGuiOverlay::draw_rect_outline(float x, float y, float w, float h,
     (void)rounding; (void)thickness;
 #else
     if (!imgui_in_frame_ || ImGui::GetCurrentContext() == nullptr ||
-        !are_finite_floats({x, y, w, h, r, g, b, a, rounding, thickness})) {
+        !are_finite_floats({x, y, w, h, r, g, b, a, rounding, thickness}) ||
+        w <= 0.0f || h <= 0.0f) {
         return;
     }
     ImDrawList* dl = ImGui::GetForegroundDrawList();
@@ -2278,7 +2295,7 @@ HRESULT Dx12ImGuiOverlay::wait_for_gpu() noexcept
     if (!command_queue_ || !fence_ || !fence_event_)
         return S_OK;
 
-    const UINT64 target = ++next_fence_value_;
+    const UINT64 target = next_fence_value_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     HRESULT hr = command_queue_->Signal(fence_.Get(), target);
     if (FAILED(hr))
         return hr;
@@ -2528,7 +2545,7 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
     imgui_frames_in_flight_ = desc1.BufferCount;
     imgui_frame_fences_.fill(0u);
     imgui_render_index_ = 0u;
-    next_fence_value_ = 0u;
+    next_fence_value_.store(0u, std::memory_order_release);
     buffers_need_recreate_ = false;
 
     width_.store(desc1.Width, std::memory_order_relaxed);
@@ -2926,7 +2943,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
     ID3D12CommandList* lists[] = {command_list_.Get()};
     command_queue_->ExecuteCommandLists(1u, lists);
 
-    const UINT64 signal_value = ++next_fence_value_;
+    const UINT64 signal_value = next_fence_value_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     hr = command_queue_->Signal(fence_.Get(), signal_value);
     if (FAILED(hr))
         return hr;
@@ -3002,7 +3019,7 @@ void Dx12ImGuiOverlay::shutdown_renderer() noexcept
     command_queue_.Reset();
     swap_chain_.Reset();
 
-    next_fence_value_ = 0u;
+    next_fence_value_.store(0u, std::memory_order_release);
     rtv_descriptor_size_ = 0u;
     srv_descriptor_size_ = 0u;
     srv_used_mask_.reset();

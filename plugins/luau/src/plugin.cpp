@@ -852,6 +852,7 @@ public:
     void activate();
     void tick(double dt);
     void unload(UnloadReason reason);
+    void release_owned_canvases() noexcept;
     void dispatch_ui(bool overlay_open, const vise_luau_ui_bridge_v1& bridge);
     void invoke_event_listener(int fn_ref, const vise::luau::DataValue& payload,
                                bool allow_natives, bool same_script);
@@ -1041,7 +1042,6 @@ private:
     int schedule_timer(lua_State* vm, double delay_ms, double interval_ms, bool repeating);
     void compact_timers() noexcept;
     void run_ui_handler(int& handler_ref, const vise_luau_ui_bridge_v1& bridge);
-    void release_owned_canvases() noexcept;
     void release_thread(Handler& handler);
     void report(lua_State* vm, std::string_view phase);
     void reset_execution() noexcept;
@@ -3521,6 +3521,16 @@ struct Runtime {
         }
     }
 
+    void release_all_owned_canvases() noexcept
+    {
+        if (active)
+            active->release_owned_canvases();
+        for (auto& entry : watched) {
+            if (entry.second.active)
+                entry.second.active->release_owned_canvases();
+        }
+    }
+
     void unload_all(Script::UnloadReason reason) noexcept
     {
         if (active)
@@ -3799,7 +3809,7 @@ int Script::ui_canvas_draw(lua_State* vm)
 
     const bool owned = std::find(self.owned_canvases_.begin(), self.owned_canvases_.end(), id) !=
                        self.owned_canvases_.end();
-    if (!owned ||
+    if (!owned || w <= 0.0f || h <= 0.0f ||
         !ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, draw_canvas),
                        sizeof(bridge.draw_canvas)) ||
         bridge.draw_canvas == nullptr) {
@@ -3865,6 +3875,10 @@ int Script::ui_push_clip_rect(lua_State* vm)
     const float y = check_finite_float(vm, 2, "push_clip_rect y must be finite");
     const float w = check_finite_float(vm, 3, "push_clip_rect w must be finite");
     const float h = check_finite_float(vm, 4, "push_clip_rect h must be finite");
+    if (w < 0.0f)
+        luaL_argerror(vm, 3, "push_clip_rect w must be non-negative");
+    if (h < 0.0f)
+        luaL_argerror(vm, 4, "push_clip_rect h must be non-negative");
     if (self.clip_stack_depth_ >= clip_stack_limit)
         luaL_errorL(vm, "UI clip stack overflow");
     if (ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, push_clip_rect),
@@ -3906,6 +3920,8 @@ int Script::ui_draw_rect_outline(lua_State* vm)
         opt_finite_float(vm, 9, 0.0f, "draw_rect_outline rounding must be finite");
     const float thickness =
         opt_finite_float(vm, 10, 1.0f, "draw_rect_outline thickness must be finite");
+    if (w <= 0.0f || h <= 0.0f)
+        return 0;
     if (ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, draw_rect_outline),
                       sizeof(bridge.draw_rect_outline)) &&
         bridge.draw_rect_outline != nullptr) {
@@ -5144,6 +5160,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         if (!runtime || runtime->host.get() != host || runtime->shutting_down)
             return;
         runtime->shutting_down = true;
+        runtime->release_all_owned_canvases();
         runtime->ui_bridge.reset();
         runtime->gameui.store(nullptr, std::memory_order_release);
         tick_handle = runtime->tick_handle;
@@ -5224,7 +5241,7 @@ VISE_LUAU_SET_GAMEUI_BRIDGE(const vise_gameui_api_v1* bridge)
     if (!runtime || runtime->shutting_down)
         return VISE_ERR_UNAVAILABLE;
     if (bridge) {
-        if (bridge->size < sizeof(vise_gameui_api_v1) ||
+        if (bridge->size < offsetof(vise_gameui_api_v1, phone_is_open) ||
             bridge->version != VISE_GAMEUI_API_VERSION || !bridge->ctx)
             return VISE_ERR_ABI_MISMATCH;
     }
@@ -5238,6 +5255,7 @@ VISE_LUAU_SET_UI_BRIDGE(const vise_luau_ui_bridge_v1* bridge)
     if (!runtime || runtime->shutting_down)
         return VISE_ERR_UNAVAILABLE;
     if (!bridge) {
+        runtime->release_all_owned_canvases();
         runtime->ui_bridge.reset();
         return VISE_OK;
     }
@@ -5248,6 +5266,11 @@ VISE_LUAU_SET_UI_BRIDGE(const vise_luau_ui_bridge_v1* bridge)
     const std::size_t copy_n = std::min(static_cast<std::size_t>(bridge->size), sizeof(stored));
     std::memcpy(&stored, bridge, copy_n);
     stored.size = static_cast<uint32_t>(copy_n);
+    if (runtime->ui_bridge.has_value() &&
+        (runtime->ui_bridge->ctx != stored.ctx ||
+         runtime->ui_bridge->destroy_canvas != stored.destroy_canvas)) {
+        runtime->release_all_owned_canvases();
+    }
     runtime->ui_bridge = stored;
     return VISE_OK;
 }

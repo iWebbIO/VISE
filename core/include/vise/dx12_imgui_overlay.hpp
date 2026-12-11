@@ -374,7 +374,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list_;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
     HANDLE fence_event_ = nullptr;
-    UINT64 next_fence_value_ = 0u;
+    std::atomic<UINT64> next_fence_value_{0u};
     UINT rtv_descriptor_size_ = 0u;
     UINT srv_descriptor_size_ = 0u;
     std::bitset<srv_heap_capacity> srv_used_mask_{};

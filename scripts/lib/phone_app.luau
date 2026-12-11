@@ -161,7 +161,7 @@ end
 function LiveCanvasMt:set_pixel(x: number, y: number, r: number, g: number, b: number, a: number?)
     local ix = math.floor(x)
     local iy = math.floor(y)
-    if ix < 0 or iy < 0 or ix >= self.width or iy >= self.height then
+    if not (ix >= 0 and iy >= 0 and ix < self.width and iy < self.height) then
         return
     end
     buffer.writeu32(self.pixels, (iy * self.width + ix) * 4, pack_rgba(r, g, b, a))
@@ -177,11 +177,14 @@ function LiveCanvasMt:fill_rect(
     b: number,
     a: number?
 )
+    if x ~= x or y ~= y or w ~= w or h ~= h then
+        return
+    end
     local x0 = math.max(0, math.floor(x))
     local y0 = math.max(0, math.floor(y))
     local x1 = math.min(self.width, math.floor(x + w))
     local y1 = math.min(self.height, math.floor(y + h))
-    if x1 <= x0 or y1 <= y0 then
+    if not (x1 > x0 and y1 > y0) then
         return
     end
     local packed = pack_rgba(r, g, b, a)
@@ -229,7 +232,7 @@ function LiveCanvasMt:draw_in_phone(
         return false
     end
     local rect = PhoneApp.screen_pixels()
-    local pad = padding or 0
+    local pad = if type(padding) == "number" and padding == padding and padding > 0 then padding else 0
     local draw_x = rect.x + pad
     local draw_y = rect.y + pad
     local draw_w = math.max(1, rect.w - pad * 2)
@@ -252,7 +255,7 @@ end
 function PhoneApp.create_canvas(width: number, height: number): LiveCanvas?
     local w = math.floor(width)
     local h = math.floor(height)
-    if w < 1 or h < 1 or w > 1024 or h > 1024 then
+    if not (w >= 1 and h >= 1 and w <= 1024 and h <= 1024) then
         return nil
     end
     local id = vise.ui.canvas_create(w, h)
@@ -329,12 +332,13 @@ end
 
 function AppMt:move_selection(delta: number)
     local count = #self.rows
-    if count == 0 then
+    if count == 0 or delta ~= delta or delta == 0 then
         return
     end
-    local idx = self.selected
+    local step = if delta > 0 then 1 else -1
+    local idx = math.clamp(math.floor(self.selected), 1, count)
     for _ = 1, count do
-        idx += delta
+        idx += step
         if idx < 1 then
             idx = count
         elseif idx > count then
@@ -349,7 +353,11 @@ end
 
 function AppMt:adjust_selected(delta: number)
     local row = self.rows[self.selected]
-    if row == nil then
+    if row == nil or not row_is_selectable(row) then
+        return
+    end
+    local step = if type(delta) == "number" and delta == delta then math.floor(delta) else 0
+    if step == 0 then
         return
     end
     if row.kind == "toggle" then
@@ -358,8 +366,8 @@ function AppMt:adjust_selected(delta: number)
             row.on_change(row.value, row)
         end
     elseif row.kind == "choice" and row.choices ~= nil and #row.choices > 0 then
-        local current = if type(row.value) == "number" then math.floor(row.value) else 1
-        local next_idx = ((current - 1 + delta) % #row.choices) + 1
+        local current = if type(row.value) == "number" and row.value == row.value then math.floor(row.value) else 1
+        local next_idx = ((current - 1 + step) % #row.choices) + 1
         row.value = next_idx
         if row.on_change ~= nil then
             row.on_change(next_idx, row)
@@ -369,7 +377,7 @@ end
 
 function AppMt:activate_selected()
     local row = self.rows[self.selected]
-    if row == nil then
+    if row == nil or not row_is_selectable(row) then
         return
     end
     if row.kind == "toggle" or row.kind == "choice" then
