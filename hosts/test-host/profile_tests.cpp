@@ -5,11 +5,18 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -18,7 +25,9 @@ using vise::core::Profile;
 using vise::core::ProfileError;
 using vise::core::ProfileMatchStatus;
 using vise::core::inspect_pe_header;
+using vise::core::is_json_schema_document;
 using vise::core::load_profile_file;
+using vise::core::load_profiles_from_directory;
 using vise::core::match_profile;
 using vise::core::parse_profile_json;
 
@@ -1129,6 +1138,159 @@ bool test_match_profile()
     return true;
 }
 
+bool test_hardening_regressions()
+{
+    static constexpr std::string_view kValidProfileJson = R"json({
+        "schema": "vise.profile.v1",
+        "build": "1.0.2.1",
+        "executable": "game.exe",
+        "sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+        "pe_image_size": 184995840,
+        "coff_timestamp": "0x6AF783D4",
+        "validation": {"identity": "local_file_verified", "integration": "not_verified"},
+        "host": {"adapter": null, "approved_runner_builds": []},
+        "capabilities": []
+    })json";
+
+    static constexpr std::string_view kSchemaJson = R"json({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "VISE Profile Schema",
+        "type": "object"
+    })json";
+
+    // 1. UTF-8 BOM tolerance for both profile JSON and JSON schema detection.
+    {
+        const std::string bom_profile = std::string("\xEF\xBB\xBF") + std::string(kValidProfileJson);
+        const auto parsed = parse_profile_json(bom_profile);
+        CHECK(parsed.error == ProfileError::none);
+        CHECK(parsed.profile.build == "1.0.2.1");
+        CHECK(parsed.profile.pe_image_size == 184995840u);
+
+        const std::string bom_schema = std::string("\xEF\xBB\xBF") + std::string(kSchemaJson);
+        CHECK(is_json_schema_document(bom_schema));
+    }
+
+    // 2. JSON value count limit protects against dense node amplification under the 1 MiB byte cap.
+    {
+        std::string huge_array;
+        huge_array.reserve(150000u);
+        huge_array.push_back('[');
+        for (std::size_t i = 0; i < 70000u; ++i) {
+            if (i > 0u)
+                huge_array.push_back(',');
+            huge_array.push_back('0');
+        }
+        huge_array.push_back(']');
+        const auto res = parse_profile_json(huge_array);
+        CHECK(res.error == ProfileError::json_syntax);
+        CHECK(res.message.find("limit") != std::string::npos);
+    }
+
+    // 3. Large object duplicate-key detection runs quickly via hash set.
+    {
+        std::string large_obj = "{";
+        large_obj.reserve(32768u);
+        for (std::size_t i = 0; i < 2000u; ++i) {
+            if (i > 0u)
+                large_obj.push_back(',');
+            large_obj += "\"k" + std::to_string(i) + "\":1";
+        }
+        large_obj += ",\"k1000\":2}";
+        const auto res = parse_profile_json(large_obj);
+        CHECK(res.error == ProfileError::json_syntax);
+        CHECK(res.message.find("duplicate") != std::string::npos);
+    }
+
+    // 4. Reject zero SizeOfImage in inspect_pe_header.
+    {
+        const auto zero_img = make_synthetic_pe(0x8664u, 0x020Bu, 0x6AF783D4u, 0u);
+        CHECK(!inspect_pe_header(zero_img).has_value());
+    }
+
+    // 5. File & directory loader hardening: BOM files, oversized files, symlinks, and POSIX FIFOs.
+    {
+        struct ScopedTempDir {
+            std::filesystem::path dir;
+            ~ScopedTempDir() noexcept
+            {
+                if (!dir.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(dir, ec);
+                }
+            }
+        };
+
+        std::error_code ec;
+        const auto base = std::filesystem::temp_directory_path(ec);
+        CHECK(!ec);
+        const auto stamp =
+            static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
+        ScopedTempDir tmp{};
+        for (unsigned attempt = 0; attempt < 16u; ++attempt) {
+            const auto candidate =
+                base / ("vise-profile-harden-" + std::to_string(stamp) + "-" + std::to_string(attempt));
+            std::error_code mkdir_ec;
+            if (std::filesystem::create_directory(candidate, mkdir_ec) && !mkdir_ec) {
+                tmp.dir = candidate;
+                break;
+            }
+        }
+        CHECK(!tmp.dir.empty());
+
+        const auto bom_profile_path = tmp.dir / "1.0.2.1.json";
+        {
+            std::ofstream out(bom_profile_path, std::ios::binary);
+            CHECK(out.is_open());
+            out << "\xEF\xBB\xBF" << kValidProfileJson;
+        }
+
+        const auto bom_schema_path = tmp.dir / "custom_schema.json";
+        {
+            std::ofstream out(bom_schema_path, std::ios::binary);
+            CHECK(out.is_open());
+            out << "\xEF\xBB\xBF" << kSchemaJson;
+        }
+
+        // Oversized file (> 1 MiB) fails cleanly with io_error.
+        const auto oversized_path = tmp.dir / "oversized.txt";
+        {
+            std::ofstream out(oversized_path, std::ios::binary);
+            CHECK(out.is_open());
+            const std::string chunk(4096u, ' ');
+            for (std::size_t i = 0; i < 257u; ++i)
+                out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        }
+        const auto oversized_res = load_profile_file(oversized_path);
+        CHECK(oversized_res.error == ProfileError::io_error);
+
+        // Symlink to a valid profile must be rejected by load_profile_file and skipped by directory loader.
+        const auto symlink_path = tmp.dir / "alias.json";
+        std::error_code sym_ec;
+        std::filesystem::create_symlink(bom_profile_path, symlink_path, sym_ec);
+        if (!sym_ec) {
+            const auto sym_res = load_profile_file(symlink_path);
+            CHECK(sym_res.error == ProfileError::io_error);
+        }
+
+#if !defined(_WIN32)
+        // POSIX named pipe (FIFO) must fail immediately without blocking.
+        const auto fifo_path = tmp.dir / "hang.json";
+        CHECK(::mkfifo(fifo_path.c_str(), 0600) == 0);
+        const auto fifo_res = load_profile_file(fifo_path);
+        CHECK(fifo_res.error == ProfileError::io_error);
+#endif
+
+        const auto dir_res = load_profiles_from_directory(tmp.dir);
+        CHECK(dir_res.directory_available);
+        CHECK(dir_res.profiles.size() == 1u);
+        CHECK(dir_res.profiles[0].profile.build == "1.0.2.1");
+        CHECK(dir_res.skipped_schema_paths.size() == 1u);
+        CHECK(dir_res.failures.empty());
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1142,6 +1304,8 @@ int main()
     if (!test_inspect_pe_header())
         return 1;
     if (!test_match_profile())
+        return 1;
+    if (!test_hardening_regressions())
         return 1;
 
     std::puts("VISE profile tests passed");

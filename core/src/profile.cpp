@@ -10,14 +10,24 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace vise::core {
 namespace {
 
 constexpr std::size_t max_profile_json_bytes = 1024u * 1024u;
 constexpr std::size_t max_json_depth = 32u;
+constexpr std::size_t max_json_values = 65536u;
+constexpr std::size_t max_profile_directory_entries = 4096u;
 constexpr std::string_view expected_schema = "vise.profile.v1";
 
 struct JsonValue {
@@ -168,6 +178,15 @@ public:
         if (input_.size() > max_profile_json_bytes) {
             error_message = "profile JSON exceeds maximum supported size";
             return false;
+        }
+
+        pos_ = 0u;
+        parsed_values_ = 0u;
+        if (input_.size() >= 3u &&
+            static_cast<unsigned char>(input_[0]) == 0xEFu &&
+            static_cast<unsigned char>(input_[1]) == 0xBBu &&
+            static_cast<unsigned char>(input_[2]) == 0xBFu) {
+            pos_ = 3u;
         }
 
         skip_whitespace();
@@ -422,16 +441,15 @@ private:
             return true;
         }
 
+        std::unordered_set<std::string> seen_keys;
         while (true) {
             std::string key;
             if (!parse_string(key, error_message))
                 return false;
 
-            for (const auto& existing : out.object()) {
-                if (existing.first == key) {
-                    error_message = "duplicate JSON object key '" + key + "'";
-                    return false;
-                }
+            if (!seen_keys.insert(key).second) {
+                error_message = "duplicate JSON object key '" + key + "'";
+                return false;
             }
 
             skip_whitespace();
@@ -467,6 +485,11 @@ private:
 
     bool parse_value(JsonValue& out, std::size_t depth, std::string& error_message)
     {
+        if (++parsed_values_ > max_json_values) {
+            error_message = "JSON value count limit exceeded";
+            return false;
+        }
+
         skip_whitespace();
         if (pos_ >= input_.size()) {
             error_message = "unexpected end of JSON input";
@@ -498,6 +521,7 @@ private:
 
     std::string_view input_;
     std::size_t pos_ = 0;
+    std::size_t parsed_values_ = 0;
 };
 
 const JsonValue* find_member(const JsonValue& object, std::string_view key) noexcept
@@ -740,9 +764,81 @@ bool read_profile_file_bytes(const std::filesystem::path& path,
                              std::string& out_contents,
                              std::string& out_error)
 {
-    std::error_code ec;
-    if (std::filesystem::is_directory(path, ec)) {
+#if !defined(_WIN32)
+    struct ScopedFd {
+        int fd = -1;
+        ~ScopedFd() noexcept
+        {
+            if (fd >= 0)
+                ::close(fd);
+        }
+    };
+
+    ScopedFd file{::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+    if (file.fd < 0) {
+        if (errno == ELOOP) {
+            out_error = "profile path must not be a symlink";
+        } else if (errno == EISDIR) {
+            out_error = "profile path is a directory";
+        } else {
+            out_error = "failed to open profile file";
+        }
+        return false;
+    }
+
+    struct stat st{};
+    if (::fstat(file.fd, &st) != 0) {
+        out_error = "failed to inspect profile file";
+        return false;
+    }
+    if (S_ISDIR(st.st_mode)) {
         out_error = "profile path is a directory";
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        out_error = "profile path must be a regular file";
+        return false;
+    }
+
+    out_contents.clear();
+    std::array<char, 4096> buffer{};
+    while (true) {
+        const ssize_t n = ::read(file.fd, buffer.data(), buffer.size());
+        if (n > 0) {
+            const auto chunk_size = static_cast<std::size_t>(n);
+            if (out_contents.size() > max_profile_json_bytes - chunk_size) {
+                out_error = "profile file exceeds maximum supported size";
+                return false;
+            }
+            out_contents.append(buffer.data(), chunk_size);
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            out_error = "failed to read profile file";
+            return false;
+        }
+    }
+
+    return true;
+#else
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    if (ec) {
+        out_error = "failed to open profile file";
+        return false;
+    }
+    if (std::filesystem::is_directory(status)) {
+        out_error = "profile path is a directory";
+        return false;
+    }
+    if (std::filesystem::is_symlink(status)) {
+        out_error = "profile path must not be a symlink";
+        return false;
+    }
+    if (!std::filesystem::is_regular_file(status)) {
+        out_error = "profile path must be a regular file";
         return false;
     }
 
@@ -773,6 +869,7 @@ bool read_profile_file_bytes(const std::filesystem::path& path,
     }
 
     return true;
+#endif
 }
 
 } // namespace
@@ -1654,16 +1751,25 @@ ProfileDirectoryLoadResult load_profiles_from_directory(const std::filesystem::p
     };
 
     std::vector<Candidate> candidates;
+    std::size_t scanned_entries = 0u;
     const std::filesystem::directory_iterator end;
     while (it != end) {
+        if (++scanned_entries > max_profile_directory_entries)
+            break;
         const auto& entry = *it;
         std::error_code entry_ec;
-        const bool regular = entry.is_regular_file(entry_ec);
-        if (!entry_ec && regular && has_json_extension_u8(entry.path())) {
-            candidates.push_back(Candidate{
-                entry.path().filename().u8string(),
-                entry.path(),
-            });
+        const auto status = entry.symlink_status(entry_ec);
+        if (!entry_ec && std::filesystem::is_regular_file(status)) {
+            try {
+                if (has_json_extension_u8(entry.path())) {
+                    candidates.push_back(Candidate{
+                        entry.path().filename().u8string(),
+                        entry.path(),
+                    });
+                }
+            } catch (...) {
+                // Skip entries with non-UTF-8/unpaired-surrogate filenames safely.
+            }
         }
         it.increment(ec);
         if (ec)
@@ -1674,7 +1780,7 @@ ProfileDirectoryLoadResult load_profiles_from_directory(const std::filesystem::p
               [](const Candidate& lhs, const Candidate& rhs) {
                   if (lhs.sort_key != rhs.sort_key)
                       return lhs.sort_key < rhs.sort_key;
-                  return lhs.path.u8string() < rhs.path.u8string();
+                  return lhs.path.native() < rhs.path.native();
               });
 
     for (const auto& candidate : candidates) {
@@ -1780,6 +1886,8 @@ std::optional<PeIdentity> inspect_pe_header(std::span<const std::byte> image_byt
 
     const uint32_t image_size =
         read_le32(image_bytes, optional_offset + optional_image_size_offset);
+    if (image_size == 0u)
+        return std::nullopt;
 
     PeIdentity identity{};
     identity.machine = machine;
