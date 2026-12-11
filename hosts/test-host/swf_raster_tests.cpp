@@ -617,16 +617,15 @@ bool test_icon_shape_requires_end_record()
     w.sb(0, 10);
     w.sb(0, 10);
     w.ub(1, 1);
-    // One horizontal straight edge; intentionally omit EndShapeRecord (000000).
+    // One horizontal straight edge ending cleanly on bit 64 (byte boundary);
+    // intentionally omit EndShapeRecord (000000) so the stream hits EOF without br.bad.
     w.ub(1, 1);
     w.ub(1, 1);
-    w.ub(8, 4); // 10 bits
+    w.ub(14, 4); // 16 bits
     w.ub(0, 1);
     w.ub(0, 1);
-    w.sb(100, 10);
-    // Pad remaining bits of the last byte with 1s so br.p reaches end without seeing fl==0.
-    while (w.bit != 0)
-        w.ub(1, 1);
+    w.sb(100, 16);
+    CHECK(w.bit == 0);
     shape.insert(shape.end(), w.bytes.begin(), w.bytes.end());
 
     std::vector<uint8_t> tags;
