@@ -535,6 +535,96 @@ bool test_parse_native_map_json()
     return true;
 }
 
+bool test_parse_native_map_json_hardening()
+{
+    // Leading UTF-8 BOM is accepted for valid native maps.
+    {
+        const std::string with_bom =
+            "\xEF\xBB\xBF"
+            R"json({"schema":"vise.native_map.v1","build":"1.0.2.1","notes":"emoji \uD83D\uDE00","natives":[{"hash":"0x1234","name":"TEST::BOM"}]})json";
+        const auto parsed = parse_native_map_json(with_bom);
+        CHECK(static_cast<bool>(parsed));
+        CHECK(parsed.error == NativeMapError::none);
+        CHECK(parsed.build == "1.0.2.1");
+        CHECK(parsed.notes == "emoji \xF0\x9F\x98\x80");
+        CHECK(parsed.entries.size() == 1u);
+        CHECK(parsed.entries[0].hash == 0x1234ull);
+        CHECK(parsed.entries[0].name == "TEST::BOM");
+    }
+
+    // BOM-only or BOM + whitespace is still an empty JSON document.
+    CHECK(parse_native_map_json("\xEF\xBB\xBF").error == NativeMapError::json_syntax);
+    CHECK(parse_native_map_json("\xEF\xBB\xBF \t\r\n").error == NativeMapError::json_syntax);
+
+    // Embedded NUL via \u0000 is rejected in keys and string fields.
+    CHECK(parse_native_map_json(R"json({
+        "schema": "vise.native_map.v1",
+        "natives": [{"hash": "0x1", "name": "PLAYER::ID\u0000EXTRA"}]
+    })json").error == NativeMapError::json_syntax);
+    CHECK(parse_native_map_json(R"json({
+        "schema": "vise.native_map.v1",
+        "notes": "bad\u0000note",
+        "natives": []
+    })json").error == NativeMapError::json_syntax);
+    CHECK(parse_native_map_json(R"json({
+        "schema\u0000": "vise.native_map.v1",
+        "natives": []
+    })json").error == NativeMapError::json_syntax);
+
+    // Unpaired UTF-16 surrogates are rejected.
+    CHECK(parse_native_map_json(R"json({
+        "schema": "vise.native_map.v1",
+        "notes": "\uD83D",
+        "natives": []
+    })json").error == NativeMapError::json_syntax);
+    CHECK(parse_native_map_json(R"json({
+        "schema": "vise.native_map.v1",
+        "notes": "\uDE00",
+        "natives": []
+    })json").error == NativeMapError::json_syntax);
+
+    // Excessive JSON value count is bounded and rejected cleanly well below the 16 MiB byte limit.
+    {
+        constexpr std::size_t excessive_elements = 262145u;
+        std::string value_bomb;
+        value_bomb.reserve(excessive_elements * 2u + 2u);
+        value_bomb.push_back('[');
+        for (std::size_t i = 0; i < excessive_elements; ++i) {
+            if (i > 0u)
+                value_bomb.push_back(',');
+            value_bomb.push_back('0');
+        }
+        value_bomb.push_back(']');
+        const auto parsed = parse_native_map_json(value_bomb);
+        CHECK(parsed.error == NativeMapError::json_syntax);
+        CHECK(parsed.message.find("value count") != std::string::npos);
+    }
+
+    // Large JSON object duplicate-key detection uses hash-set lookup and catches late duplicates.
+    {
+        constexpr std::size_t key_count = 4096u;
+        std::string large_obj;
+        large_obj.reserve(key_count * 12u + 32u);
+        large_obj.push_back('{');
+        for (std::size_t i = 0; i < key_count; ++i) {
+            if (i > 0u)
+                large_obj.push_back(',');
+            large_obj += "\"k" + std::to_string(i) + "\":0";
+        }
+        std::string with_dup = large_obj + ",\"k0\":1}";
+        large_obj.push_back('}');
+
+        const auto dup_result = parse_native_map_json(with_dup);
+        CHECK(dup_result.error == NativeMapError::json_syntax);
+        CHECK(dup_result.message.find("duplicate") != std::string::npos);
+
+        const auto unique_result = parse_native_map_json(large_obj);
+        CHECK(unique_result.error == NativeMapError::unknown_field);
+    }
+
+    return true;
+}
+
 bool test_load_1021_native_map()
 {
     const auto path = std::filesystem::path(natives_1021_path);
@@ -589,6 +679,8 @@ int main()
     if (!test_native_registry())
         return 1;
     if (!test_parse_native_map_json())
+        return 1;
+    if (!test_parse_native_map_json_hardening())
         return 1;
     if (!test_load_1021_native_map())
         return 1;
