@@ -18,6 +18,7 @@ namespace {
 
 constexpr std::size_t max_native_map_json_bytes = 16u * 1024u * 1024u;
 constexpr std::size_t max_json_depth = 32u;
+constexpr std::size_t max_json_values = 262144u;
 constexpr std::string_view expected_native_map_schema = "vise.native_map.v1";
 
 struct JsonValue {
@@ -134,6 +135,15 @@ public:
             return false;
         }
 
+        pos_ = 0u;
+        parsed_values_ = 0u;
+        if (input_.size() >= 3u &&
+            static_cast<unsigned char>(input_[0]) == 0xEFu &&
+            static_cast<unsigned char>(input_[1]) == 0xBBu &&
+            static_cast<unsigned char>(input_[2]) == 0xBFu) {
+            pos_ = 3u;
+        }
+
         skip_whitespace();
         if (pos_ >= input_.size()) {
             error_message = "empty JSON document";
@@ -229,6 +239,10 @@ private:
                 uint16_t unit = 0;
                 if (!parse_hex4(unit)) {
                     error_message = "invalid \\uXXXX escape in JSON string";
+                    return false;
+                }
+                if (unit == 0u) {
+                    error_message = "embedded NUL character in JSON string";
                     return false;
                 }
                 if (unit >= 0xDC00u && unit <= 0xDFFFu) {
@@ -386,16 +400,15 @@ private:
             return true;
         }
 
+        std::unordered_set<std::string> seen_keys;
         while (true) {
             std::string key;
             if (!parse_string(key, error_message))
                 return false;
 
-            for (const auto& existing : out.object()) {
-                if (existing.first == key) {
-                    error_message = "duplicate JSON object key '" + key + "'";
-                    return false;
-                }
+            if (!seen_keys.insert(key).second) {
+                error_message = "duplicate JSON object key '" + key + "'";
+                return false;
             }
 
             skip_whitespace();
@@ -431,6 +444,11 @@ private:
 
     bool parse_value(JsonValue& out, std::size_t depth, std::string& error_message)
     {
+        if (++parsed_values_ > max_json_values) {
+            error_message = "JSON value count limit exceeded";
+            return false;
+        }
+
         skip_whitespace();
         if (pos_ >= input_.size()) {
             error_message = "unexpected end of JSON input";
@@ -462,6 +480,7 @@ private:
 
     std::string_view input_;
     std::size_t pos_ = 0;
+    std::size_t parsed_values_ = 0;
 };
 
 const JsonValue* find_member(const JsonValue& object, std::string_view key) noexcept
