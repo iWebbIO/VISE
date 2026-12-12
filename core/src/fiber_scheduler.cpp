@@ -35,7 +35,12 @@ struct FiberSchedulerBridge {
     static VOID WINAPI trampoline(LPVOID param)
     {
         auto* const slot = static_cast<FiberScheduler::Slot*>(param);
-        slot->entry(slot->user);
+        try {
+            slot->entry(slot->user);
+        } catch (...) {
+            // Isolate faulting fiber exceptions so they cannot unwind across the
+            // Win32 fiber boundary and terminate the host process.
+        }
         slot->state = FiberScheduler::SlotState::finished;
 
         // Returning from a Win32 fiber exits the thread; always switch back to
@@ -107,7 +112,12 @@ struct FiberSchedulerBridge {
         // Active slot is set by tick() before the initial swapcontext(), avoiding
         // 64-bit pointer truncation through makecontext() int varargs.
         auto* const slot = active_slot;
-        slot->entry(slot->user);
+        try {
+            slot->entry(slot->user);
+        } catch (...) {
+            // Isolate faulting fiber exceptions so they cannot unwind across the
+            // ucontext/makecontext boundary and terminate the host process.
+        }
         slot->state = FiberScheduler::SlotState::finished;
 
         for (;;) {

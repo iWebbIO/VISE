@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -441,6 +442,183 @@ bool test_preexisting_host_fiber_preserved()
     return true;
 }
 
+struct ThrowFiberContext {
+    int stage = 0;
+    bool should_throw = true;
+    bool throw_std_exception = true;
+    bool yield_before_throw = false;
+    double wait_ms = 0.0;
+    bool yield_ok = true;
+    bool unwound = false;
+    bool reached_after_throw = false;
+};
+
+struct UnwindRecorder {
+    bool* unwound = nullptr;
+
+    ~UnwindRecorder() noexcept
+    {
+        if (unwound != nullptr)
+            *unwound = true;
+    }
+};
+
+void throwing_fiber(void* user)
+{
+    auto* ctx = static_cast<ThrowFiberContext*>(user);
+    UnwindRecorder recorder{&ctx->unwound};
+    ctx->stage = 1;
+
+    if (ctx->yield_before_throw) {
+        if (FiberScheduler::yield_ms(ctx->wait_ms) != VISE_OK) {
+            ctx->yield_ok = false;
+            return;
+        }
+        ctx->stage = 2;
+    }
+
+    if (ctx->should_throw) {
+        if (ctx->throw_std_exception)
+            throw std::runtime_error("intentional fiber fault");
+        throw 42;
+    }
+
+    ctx->reached_after_throw = true;
+}
+
+bool test_trampoline_exception_isolation_immediate()
+{
+    FiberScheduler scheduler;
+
+    ThrowFiberContext std_fault{};
+    std_fault.throw_std_exception = true;
+
+    ThrowFiberContext int_fault{};
+    int_fault.throw_std_exception = false;
+
+    CancelTargetContext sibling{};
+
+    vise_handle_t h_std{};
+    vise_handle_t h_int{};
+    vise_handle_t h_sibling{};
+    CHECK(scheduler.spawn(throwing_fiber, &std_fault, &h_std) == VISE_OK);
+    CHECK(scheduler.spawn(throwing_fiber, &int_fault, &h_int) == VISE_OK);
+    CHECK(scheduler.spawn(yielding_target_fiber, &sibling, &h_sibling) == VISE_OK);
+    CHECK(scheduler.active_count() == 3u);
+
+    // Tick 1: both throwing fibers fault immediately and are isolated + reclaimed;
+    // the sibling fiber still runs step 1 and yields normally.
+    CHECK(scheduler.tick(0.0) == VISE_OK);
+    CHECK(std_fault.stage == 1);
+    CHECK(std_fault.unwound);
+    CHECK(!std_fault.reached_after_throw);
+    CHECK(int_fault.stage == 1);
+    CHECK(int_fault.unwound);
+    CHECK(!int_fault.reached_after_throw);
+    CHECK(sibling.step == 1);
+    CHECK(scheduler.active_count() == 1u);
+
+    // Faulting fibers transitioned to finished and their handles are now stale.
+    CHECK(scheduler.cancel(h_std) == VISE_ERR_NOT_FOUND);
+    CHECK(scheduler.cancel(h_int) == VISE_ERR_NOT_FOUND);
+
+    // Subsequent spawns reuse the reclaimed slots with bumped generations.
+    int reused_std_runs = 0;
+    int reused_int_runs = 0;
+    vise_handle_t h_reused_std{};
+    vise_handle_t h_reused_int{};
+    CHECK(scheduler.spawn(oneshot_fiber, &reused_std_runs, &h_reused_std) == VISE_OK);
+    CHECK(scheduler.spawn(oneshot_fiber, &reused_int_runs, &h_reused_int) == VISE_OK);
+    CHECK(h_reused_std.id == h_std.id);
+    CHECK(h_reused_std.generation == h_std.generation + 1u);
+    CHECK(h_reused_int.id == h_int.id);
+    CHECK(h_reused_int.generation == h_int.generation + 1u);
+    CHECK(scheduler.active_count() == 3u);
+
+    // Tick 2: sibling advances to step 2 and both reused-slot fibers execute cleanly.
+    CHECK(scheduler.tick(0.0) == VISE_OK);
+    CHECK(sibling.step == 2);
+    CHECK(reused_std_runs == 1);
+    CHECK(reused_int_runs == 1);
+    CHECK(scheduler.active_count() == 1u);
+
+    // Tick 3: sibling completes cleanly.
+    CHECK(scheduler.tick(0.0) == VISE_OK);
+    CHECK(sibling.step == 3);
+    CHECK(scheduler.active_count() == 0u);
+    return true;
+}
+
+bool test_trampoline_exception_isolation_after_yield()
+{
+    FiberScheduler scheduler;
+
+    ThrowFiberContext std_fault{};
+    std_fault.throw_std_exception = true;
+    std_fault.yield_before_throw = true;
+    std_fault.wait_ms = 0.0;
+
+    ThrowFiberContext int_fault{};
+    int_fault.throw_std_exception = false;
+    int_fault.yield_before_throw = true;
+    int_fault.wait_ms = 100.0;
+
+    CancelTargetContext sibling{};
+
+    vise_handle_t h_std{};
+    vise_handle_t h_int{};
+    vise_handle_t h_sibling{};
+    CHECK(scheduler.spawn(throwing_fiber, &std_fault, &h_std) == VISE_OK);
+    CHECK(scheduler.spawn(throwing_fiber, &int_fault, &h_int) == VISE_OK);
+    CHECK(scheduler.spawn(yielding_target_fiber, &sibling, &h_sibling) == VISE_OK);
+    CHECK(scheduler.active_count() == 3u);
+
+    // Tick 1: all three fibers execute step 1 and yield.
+    CHECK(scheduler.tick(0.0) == VISE_OK);
+    CHECK(std_fault.stage == 1);
+    CHECK(!std_fault.unwound);
+    CHECK(int_fault.stage == 1);
+    CHECK(!int_fault.unwound);
+    CHECK(sibling.step == 1);
+    CHECK(scheduler.active_count() == 3u);
+
+    // Tick 2 (0.05s = 50ms): std_fault resumes and throws std::runtime_error;
+    // int_fault is still waiting (50ms remaining); sibling advances to step 2.
+    CHECK(scheduler.tick(0.05) == VISE_OK);
+    CHECK(std_fault.stage == 2);
+    CHECK(std_fault.yield_ok);
+    CHECK(std_fault.unwound);
+    CHECK(!std_fault.reached_after_throw);
+    CHECK(int_fault.stage == 1);
+    CHECK(!int_fault.unwound);
+    CHECK(sibling.step == 2);
+    CHECK(scheduler.active_count() == 2u);
+    CHECK(scheduler.cancel(h_std) == VISE_ERR_NOT_FOUND);
+
+    // Tick 3 (0.05s = 50ms): int_fault wakes after 100ms total and throws int;
+    // sibling completes step 3 cleanly.
+    CHECK(scheduler.tick(0.05) == VISE_OK);
+    CHECK(int_fault.stage == 2);
+    CHECK(int_fault.yield_ok);
+    CHECK(int_fault.unwound);
+    CHECK(!int_fault.reached_after_throw);
+    CHECK(sibling.step == 3);
+    CHECK(scheduler.active_count() == 0u);
+    CHECK(scheduler.cancel(h_int) == VISE_ERR_NOT_FOUND);
+
+    // Reclaimed slots remain reusable after yield-then-throw isolation.
+    int follow_up_runs = 0;
+    vise_handle_t h_follow_up{};
+    CHECK(scheduler.spawn(oneshot_fiber, &follow_up_runs, &h_follow_up) == VISE_OK);
+    CHECK(h_follow_up.id == h_std.id);
+    CHECK(h_follow_up.generation == h_std.generation + 1u);
+    CHECK(scheduler.tick(0.0) == VISE_OK);
+    CHECK(follow_up_runs == 1);
+    CHECK(scheduler.active_count() == 0u);
+    return true;
+}
+
+
 #else
 
 void stub_fiber(void*)
@@ -487,6 +665,10 @@ int main()
     if (!test_validation_and_capacity())
         return 1;
     if (!test_preexisting_host_fiber_preserved())
+        return 1;
+    if (!test_trampoline_exception_isolation_immediate())
+        return 1;
+    if (!test_trampoline_exception_isolation_after_yield())
         return 1;
 #else
     if (!test_unsupported_platform_stub())
