@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <optional>
 #include <span>
@@ -348,6 +349,58 @@ bool unit_storage_and_input()
     CHECK(vise::luau::parse_json("\"\\uD83D\\uDE00\"", emoji));
     CHECK(emoji.is_string() && std::get<std::string>(emoji.value) == "\xF0\x9F\x98\x80");
 
+    // UTF-8 BOM handling: single leading BOM accepted; BOM-only and double BOM rejected.
+    {
+        vise::luau::DataValue bom_parsed;
+        CHECK(vise::luau::parse_json("\xEF\xBB\xBF{\"ok\":true}", bom_parsed));
+        CHECK(bom_parsed.is_object());
+        const auto& bom_obj = std::get<vise::luau::DataObject>(bom_parsed.value);
+        CHECK(bom_obj.contains("ok") && bom_obj.at("ok") == vise::luau::DataValue(true));
+
+        CHECK(!vise::luau::parse_json("\xEF\xBB\xBF", bad));
+        CHECK(!vise::luau::parse_json("\xEF\xBB\xBF   \r\n", bad));
+        CHECK(!vise::luau::parse_json("\xEF\xBB\xBF\xEF\xBB\xBF{}", bad));
+    }
+
+    // Embedded NUL via \u0000 rejected in strings, object keys, and menu bridge JSON.
+    {
+        CHECK(!vise::luau::parse_json("\"a\\u0000b\"", bad));
+        CHECK(!vise::luau::parse_json("{\"k\\u0000\":1}", bad));
+        CHECK(!vise::luau::parse_json("{\"nested\":{\"msg\":\"hi\\u0000\"}}", bad));
+        CHECK(!vise::luau::write_menu_bridge_json("{\"menus\":[\"a\\u0000b\"]}", dir.path));
+    }
+
+    // Duplicate object keys rejected at root and nested levels (parse_json and ScriptStorage).
+    {
+        CHECK(!vise::luau::parse_json("{\"a\":1,\"a\":2}", bad));
+        CHECK(!vise::luau::parse_json("{\"outer\":{\"k\":1,\"k\":2}}", bad));
+        CHECK(!vise::luau::parse_json("[{\"x\":1,\"x\":2}]", bad));
+    }
+
+    // Nesting depth enforcement: empty containers respect max_depth and extreme max_depth is capped.
+    {
+        vise::luau::DataValue depth_val;
+        CHECK(vise::luau::parse_json("42", depth_val, vise::luau::max_storage_bytes, 0u));
+        CHECK(!vise::luau::parse_json("[]", depth_val, vise::luau::max_storage_bytes, 0u));
+        CHECK(!vise::luau::parse_json("{}", depth_val, vise::luau::max_storage_bytes, 0u));
+        CHECK(depth_val == vise::luau::DataValue(42.0));
+
+        CHECK(vise::luau::parse_json("[]", depth_val, vise::luau::max_storage_bytes, 1u));
+        CHECK(vise::luau::parse_json("[1,2]", depth_val, vise::luau::max_storage_bytes, 1u));
+        CHECK(vise::luau::parse_json("{\"a\":1}", depth_val, vise::luau::max_storage_bytes, 1u));
+        CHECK(!vise::luau::parse_json("[[]]", depth_val, vise::luau::max_storage_bytes, 1u));
+        CHECK(!vise::luau::parse_json("{\"a\":{}}", depth_val, vise::luau::max_storage_bytes, 1u));
+
+        CHECK(vise::luau::parse_json("[[]]", depth_val, vise::luau::max_storage_bytes, 2u));
+        CHECK(vise::luau::parse_json("{\"a\":{\"b\":1}}", depth_val, vise::luau::max_storage_bytes, 2u));
+        CHECK(!vise::luau::parse_json("[[[]]]", depth_val, vise::luau::max_storage_bytes, 2u));
+        CHECK(!vise::luau::parse_json("{\"a\":{\"b\":{}}}", depth_val, vise::luau::max_storage_bytes, 2u));
+
+        const std::string deep = std::string(70u, '[') + std::string(70u, ']');
+        CHECK(!vise::luau::parse_json(deep, depth_val, vise::luau::max_storage_bytes,
+                                      std::numeric_limits<std::size_t>::max(), 10000u));
+    }
+
     // 4. ScriptStorage atomic persistence & cap enforcement.
     {
         vise::luau::ScriptStorage store(*good);
@@ -381,6 +434,13 @@ bool unit_storage_and_input()
         CHECK(reopened.get("third") && *reopened.get("third") == vise::luau::DataValue(values));
         std::ofstream(path, std::ios::trunc) << R"({"key":1,"key":2})";
         CHECK(!reopened.load() && reopened.size() == 0u);
+        std::ofstream(path, std::ios::trunc) << R"({"outer":{"dup":1,"dup":2}})";
+        CHECK(!reopened.load() && reopened.size() == 0u);
+        std::ofstream(path, std::ios::trunc) << R"({"msg":"bad\u0000nul"})";
+        CHECK(!reopened.load() && reopened.size() == 0u);
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << "\xEF\xBB\xBF" << R"({"bom":7})";
+        CHECK(reopened.load() && reopened.size() == 1u);
+        CHECK(reopened.get("bom") && *reopened.get("bom") == vise::luau::DataValue(7.0));
     }
 
 #ifdef _WIN32

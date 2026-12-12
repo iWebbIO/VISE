@@ -241,8 +241,10 @@ bool serialize_value(const DataValue& val, std::string& out, std::size_t max_byt
 
 class JsonParser {
 public:
+    static constexpr std::size_t hard_max_depth = 64u;
+
     JsonParser(std::string_view input, std::size_t max_depth, std::size_t max_nodes) noexcept
-        : input_(input), max_depth_(max_depth), max_nodes_(max_nodes)
+        : input_(input), max_depth_(std::min(max_depth, hard_max_depth)), max_nodes_(max_nodes)
     {
     }
 
@@ -255,11 +257,21 @@ public:
     bool parse(DataValue& out) noexcept
     {
         try {
+            if (pos_ == 0u && input_.size() >= 3u &&
+                static_cast<unsigned char>(input_[0]) == 0xEFu &&
+                static_cast<unsigned char>(input_[1]) == 0xBBu &&
+                static_cast<unsigned char>(input_[2]) == 0xBFu) {
+                pos_ = 3u;
+            }
             skip_ws();
-            if (!parse_value(out, 0u))
+            DataValue parsed;
+            if (!parse_value(parsed, 0u))
                 return false;
             skip_ws();
-            return pos_ == input_.size();
+            if (pos_ != input_.size())
+                return false;
+            out = std::move(parsed);
+            return true;
         } catch (...) {
             return false;
         }
@@ -364,6 +376,8 @@ private:
                 case 'u': {
                     uint32_t code = 0;
                     if (!parse_hex4(code))
+                        return false;
+                    if (code == 0u)
                         return false;
                     if (code >= 0xD800u && code <= 0xDBFFu) {
                         if (!consume("\\u"))
@@ -488,6 +502,8 @@ private:
             return true;
         }
         if (ch == '[') {
+            if (depth >= max_depth_)
+                return false;
             ++pos_;
             DataArray arr;
             skip_ws();
@@ -515,6 +531,8 @@ private:
             }
         }
         if (ch == '{') {
+            if (depth >= max_depth_)
+                return false;
             ++pos_;
             DataObject obj;
             skip_ws();
@@ -532,17 +550,20 @@ private:
                 if (!peek(ch) || ch != ':')
                     return false;
                 ++pos_;
+                if (obj.contains(key))
+                    return false;
                 if (storage_root_ && depth == 0u) {
                     // Scripts write independent values. One large value must not
                     // spend the next key's budget or make a valid save unreadable.
-                    if (obj.size() >= max_storage_keys || !is_valid_storage_key(key) || obj.contains(key))
+                    if (obj.size() >= max_storage_keys || !is_valid_storage_key(key))
                         return false;
                     nodes_ = 0u;
                 }
                 DataValue val;
                 if (!parse_value(val, depth + 1u))
                     return false;
-                obj.insert_or_assign(std::move(key), std::move(val));
+                if (!obj.emplace(std::move(key), std::move(val)).second)
+                    return false;
                 skip_ws();
                 if (!peek(ch))
                     return false;
@@ -593,6 +614,12 @@ bool read_bounded_regular_file(const std::filesystem::path& path, std::size_t ma
 {
     not_found = false;
     out.clear();
+    constexpr std::size_t max_safe_bytes =
+        std::min<std::size_t>(
+            std::numeric_limits<std::size_t>::max() - 1u,
+            static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()) - 1u);
+    if (max_bytes > max_safe_bytes)
+        return false;
     try {
 #if !defined(_WIN32)
         const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -619,7 +646,7 @@ bool read_bounded_regular_file(const std::filesystem::path& path, std::size_t ma
         out.reserve(static_cast<std::size_t>(st.st_size));
         char buf[4096];
         while (true) {
-            const std::size_t remaining = (max_bytes + 1u) - out.size();
+            const std::size_t remaining = (max_bytes - out.size()) + 1u;
             const std::size_t want = std::min(sizeof(buf), remaining);
             const ssize_t n = ::read(fd, buf, want);
             if (n > 0) {
