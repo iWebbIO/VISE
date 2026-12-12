@@ -1898,6 +1898,7 @@ void Dx12ImGuiOverlay::destroy_canvas(uint32_t canvas_id)
         if (it->id != canvas_id)
             continue;
         if (it->gpu_ready) {
+            retired_canvases_.reserve(retired_canvases_.size() + 1u);
             RetiredCanvas retired{};
             retired.texture = std::move(it->texture);
             retired.upload_buffers = std::move(it->upload_buffers);
