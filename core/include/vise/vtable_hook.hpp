@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 
 #ifdef _WIN32
 
@@ -19,10 +20,294 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 
+#endif // _WIN32
+
 namespace vise::core {
 
-// Atomic single-slot vtable detour with automatic restoration on uninstall or
-// destruction.
+enum class VtableUninstallStatus {
+    not_installed,
+    restored,
+    chained_preserved,
+    protect_failed,
+};
+
+struct VtableSlotUninstallResult {
+    VtableUninstallStatus status = VtableUninstallStatus::not_installed;
+    void* observed = nullptr;
+    void* expected_detour = nullptr;
+    void* original = nullptr;
+};
+
+struct VtableSlotProtectOps {
+    using ProtectFn = bool (*)(void** slot,
+                               void* ctx,
+                               std::uintptr_t* out_prev_protect) noexcept;
+    using RestoreFn = void (*)(void** slot,
+                               void* ctx,
+                               std::uintptr_t prev_protect) noexcept;
+
+    ProtectFn make_writable = nullptr;
+    RestoreFn restore = nullptr;
+    void* ctx = nullptr;
+};
+
+inline void* atomic_exchange_vtable_slot(void** slot, void* value) noexcept
+{
+#ifdef _WIN32
+    return InterlockedExchangePointer(static_cast<PVOID volatile*>(slot), value);
+#else
+    return __atomic_exchange_n(slot, value, __ATOMIC_SEQ_CST);
+#endif
+}
+
+inline void* atomic_compare_exchange_vtable_slot(void** slot,
+                                                 void* exchange,
+                                                 void* comparand) noexcept
+{
+#ifdef _WIN32
+    return InterlockedCompareExchangePointer(
+        static_cast<PVOID volatile*>(slot), exchange, comparand);
+#else
+    void* expected = comparand;
+    (void)__atomic_compare_exchange_n(
+        slot, &expected, exchange, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected;
+#endif
+}
+
+// Portable atomic single-slot vtable detour with compare-and-swap uninstall so
+// chained third-party hooks are never clobbered. Platform callers (such as
+// Windows VtableHook) supply VtableSlotProtectOps to toggle page permissions.
+class VtableSlotHook {
+public:
+    VtableSlotHook() noexcept = default;
+
+    ~VtableSlotHook() noexcept
+    {
+        (void)uninstall();
+    }
+
+    VtableSlotHook(const VtableSlotHook&) = delete;
+    VtableSlotHook& operator=(const VtableSlotHook&) = delete;
+
+    VtableSlotHook(VtableSlotHook&& other) noexcept
+        : vtable_(other.vtable_),
+          slot_index_(other.slot_index_),
+          original_(other.original_),
+          detour_(other.detour_),
+          installed_(other.installed_)
+    {
+        other.vtable_ = nullptr;
+        other.slot_index_ = 0;
+        other.original_ = nullptr;
+        other.detour_ = nullptr;
+        other.installed_ = false;
+    }
+
+    VtableSlotHook& operator=(VtableSlotHook&& other) noexcept
+    {
+        if (this != &other) {
+            (void)uninstall();
+            vtable_ = other.vtable_;
+            slot_index_ = other.slot_index_;
+            original_ = other.original_;
+            detour_ = other.detour_;
+            installed_ = other.installed_;
+            other.vtable_ = nullptr;
+            other.slot_index_ = 0;
+            other.original_ = nullptr;
+            other.detour_ = nullptr;
+            other.installed_ = false;
+        }
+        return *this;
+    }
+
+    bool install(void* object,
+                 std::size_t slot_index,
+                 void* detour,
+                 void** out_original,
+                 const VtableSlotProtectOps* protect_ops = nullptr) noexcept
+    {
+        if (out_original != nullptr)
+            *out_original = nullptr;
+
+        if (installed_ || object == nullptr || detour == nullptr)
+            return false;
+
+        void** vtable = *reinterpret_cast<void***>(object);
+        if (vtable == nullptr)
+            return false;
+
+        void** slot = &vtable[slot_index];
+        void* current = *slot;
+        if (current == nullptr || current == detour)
+            return false;
+
+        std::uintptr_t prev_protect = 0;
+        const bool has_protect =
+            (protect_ops != nullptr && protect_ops->make_writable != nullptr);
+        if (has_protect && !protect_ops->make_writable(slot, protect_ops->ctx, &prev_protect))
+            return false;
+
+        if (out_original != nullptr)
+            *out_original = current;
+
+        void* previous = atomic_exchange_vtable_slot(slot, detour);
+
+        if (previous == nullptr || previous == detour) {
+            (void)atomic_compare_exchange_vtable_slot(slot, previous, detour);
+            if (has_protect && protect_ops->restore != nullptr)
+                protect_ops->restore(slot, protect_ops->ctx, prev_protect);
+            if (out_original != nullptr)
+                *out_original = nullptr;
+            return false;
+        }
+
+        if (has_protect && protect_ops->restore != nullptr)
+            protect_ops->restore(slot, protect_ops->ctx, prev_protect);
+
+        vtable_ = vtable;
+        slot_index_ = slot_index;
+        original_ = previous;
+        detour_ = detour;
+        installed_ = true;
+        if (out_original != nullptr)
+            *out_original = previous;
+
+        return true;
+    }
+
+    VtableSlotUninstallResult uninstall(
+        const VtableSlotProtectOps* protect_ops = nullptr) noexcept
+    {
+        VtableSlotUninstallResult result{};
+        if (!installed_ || vtable_ == nullptr) {
+            vtable_ = nullptr;
+            slot_index_ = 0;
+            original_ = nullptr;
+            detour_ = nullptr;
+            installed_ = false;
+            return result;
+        }
+
+        result.expected_detour = detour_;
+        result.original = original_;
+
+        void** slot = &vtable_[slot_index_];
+        std::uintptr_t prev_protect = 0;
+        const bool has_protect =
+            (protect_ops != nullptr && protect_ops->make_writable != nullptr);
+        if (has_protect && !protect_ops->make_writable(slot, protect_ops->ctx, &prev_protect)) {
+            result.status = VtableUninstallStatus::protect_failed;
+            vtable_ = nullptr;
+            slot_index_ = 0;
+            original_ = nullptr;
+            detour_ = nullptr;
+            installed_ = false;
+            return result;
+        }
+
+        void* const observed = atomic_compare_exchange_vtable_slot(slot, original_, detour_);
+        result.observed = observed;
+
+        if (has_protect && protect_ops->restore != nullptr)
+            protect_ops->restore(slot, protect_ops->ctx, prev_protect);
+
+        result.status = (observed == detour_)
+            ? VtableUninstallStatus::restored
+            : VtableUninstallStatus::chained_preserved;
+
+        vtable_ = nullptr;
+        slot_index_ = 0;
+        original_ = nullptr;
+        detour_ = nullptr;
+        installed_ = false;
+        return result;
+    }
+
+    bool installed() const noexcept { return installed_; }
+    void* original() const noexcept { return original_; }
+    void* detour() const noexcept { return detour_; }
+    std::size_t slot_index() const noexcept { return slot_index_; }
+
+private:
+    void** vtable_ = nullptr;
+    std::size_t slot_index_ = 0;
+    void* original_ = nullptr;
+    void* detour_ = nullptr;
+    bool installed_ = false;
+};
+
+// Coordinates paired two-slot vtable installation (e.g. Present + ResizeBuffers)
+// with rollback that clears saved original pointers on clean restoration and
+// preserves them when a third-party hook chained on top.
+struct VtableHookPair {
+    struct UninstallResult {
+        VtableSlotUninstallResult first{};
+        VtableSlotUninstallResult second{};
+    };
+
+    VtableSlotHook first_hook{};
+    VtableSlotHook second_hook{};
+    void* original_first = nullptr;
+    void* original_second = nullptr;
+    bool installed = false;
+
+    bool install(void* object,
+                 std::size_t first_slot,
+                 void* first_detour,
+                 std::size_t second_slot,
+                 void* second_detour,
+                 const VtableSlotProtectOps* protect_ops = nullptr) noexcept
+    {
+        if (installed || object == nullptr || first_detour == nullptr ||
+            second_detour == nullptr || first_slot == second_slot) {
+            return false;
+        }
+
+        void* orig_first = nullptr;
+        if (!first_hook.install(object, first_slot, first_detour, &orig_first, protect_ops))
+            return false;
+
+        original_first = orig_first;
+
+        void* orig_second = nullptr;
+        if (!second_hook.install(object, second_slot, second_detour, &orig_second, protect_ops)) {
+            const VtableSlotUninstallResult rollback = first_hook.uninstall(protect_ops);
+            if (rollback.status == VtableUninstallStatus::restored)
+                original_first = nullptr;
+            original_second = nullptr;
+            return false;
+        }
+
+        original_second = orig_second;
+        installed = true;
+        return true;
+    }
+
+    UninstallResult uninstall(const VtableSlotProtectOps* protect_ops = nullptr) noexcept
+    {
+        UninstallResult result{};
+        if (!installed)
+            return result;
+
+        result.first = first_hook.uninstall(protect_ops);
+        result.second = second_hook.uninstall(protect_ops);
+
+        if (result.first.status == VtableUninstallStatus::restored)
+            original_first = nullptr;
+        if (result.second.status == VtableUninstallStatus::restored)
+            original_second = nullptr;
+
+        installed = false;
+        return result;
+    }
+};
+
+#ifdef _WIN32
+
+// Atomic single-slot vtable detour with automatic CAS restoration on uninstall
+// or destruction. Preserves chained third-party hooks instead of clobbering.
 class VtableHook {
 public:
     VtableHook() noexcept = default;
@@ -38,16 +323,14 @@ public:
                  void* detour,
                  void** out_original) noexcept;
 
-    void uninstall() noexcept;
+    VtableSlotUninstallResult uninstall() noexcept;
 
     bool installed() const noexcept;
     void* original() const noexcept;
+    void* detour() const noexcept;
 
 private:
-    void** vtable_ = nullptr;
-    std::size_t slot_index_ = 0;
-    void* original_ = nullptr;
-    bool installed_ = false;
+    VtableSlotHook slot_hook_{};
 };
 
 // Hooks IDXGISwapChain::Present (COM slot 8) and IDXGISwapChain::ResizeBuffers
@@ -108,6 +391,6 @@ private:
     std::atomic<bool> installed_{false};
 };
 
-} // namespace vise::core
-
 #endif // _WIN32
+
+} // namespace vise::core

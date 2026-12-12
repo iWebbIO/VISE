@@ -3,6 +3,8 @@
 #ifdef _WIN32
 
 #include <cstdint>
+#include <cstdio>
+#include <utility>
 
 namespace vise::core {
 namespace {
@@ -36,6 +38,65 @@ private:
     SRWLOCK& lock_;
 };
 
+bool win32_make_slot_writable(void** slot,
+                              void* ctx,
+                              std::uintptr_t* out_prev_protect) noexcept
+{
+    (void)ctx;
+    DWORD old_protect = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protect))
+        return false;
+    if (out_prev_protect != nullptr)
+        *out_prev_protect = static_cast<std::uintptr_t>(old_protect);
+    return true;
+}
+
+void win32_restore_slot_protect(void** slot,
+                                void* ctx,
+                                std::uintptr_t prev_protect) noexcept
+{
+    (void)ctx;
+    DWORD restore_protect = 0;
+    (void)VirtualProtect(slot,
+                         sizeof(void*),
+                         static_cast<DWORD>(prev_protect),
+                         &restore_protect);
+}
+
+const VtableSlotProtectOps kWin32ProtectOps{
+    &win32_make_slot_writable,
+    &win32_restore_slot_protect,
+    nullptr,
+};
+
+void log_vtable_uninstall_warning(const VtableSlotUninstallResult& result,
+                                  std::size_t slot_index) noexcept
+{
+    char buffer[256];
+    if (result.status == VtableUninstallStatus::chained_preserved) {
+        (void)std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[VISE] VtableHook::uninstall: slot %zu points to %p (expected %p); "
+            "preserving chained hook instead of restoring %p\n",
+            slot_index,
+            result.observed,
+            result.expected_detour,
+            result.original);
+        OutputDebugStringA(buffer);
+    } else if (result.status == VtableUninstallStatus::protect_failed) {
+        (void)std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[VISE] VtableHook::uninstall: VirtualProtect failed on slot %zu "
+            "(detour %p, original %p); leaving slot unchanged\n",
+            slot_index,
+            result.expected_detour,
+            result.original);
+        OutputDebugStringA(buffer);
+    }
+}
+
 SRWLOCK g_hook_lock = SRWLOCK_INIT;
 CONDITION_VARIABLE g_detour_cv = CONDITION_VARIABLE_INIT;
 Dx12SwapChainHook* g_active_hook = nullptr;
@@ -48,33 +109,19 @@ DWORD g_detour_thread_id = 0;
 
 VtableHook::~VtableHook() noexcept
 {
-    uninstall();
+    (void)uninstall();
 }
 
 VtableHook::VtableHook(VtableHook&& other) noexcept
-    : vtable_(other.vtable_),
-      slot_index_(other.slot_index_),
-      original_(other.original_),
-      installed_(other.installed_)
+    : slot_hook_(std::move(other.slot_hook_))
 {
-    other.vtable_ = nullptr;
-    other.slot_index_ = 0;
-    other.original_ = nullptr;
-    other.installed_ = false;
 }
 
 VtableHook& VtableHook::operator=(VtableHook&& other) noexcept
 {
     if (this != &other) {
-        uninstall();
-        vtable_ = other.vtable_;
-        slot_index_ = other.slot_index_;
-        original_ = other.original_;
-        installed_ = other.installed_;
-        other.vtable_ = nullptr;
-        other.slot_index_ = 0;
-        other.original_ = nullptr;
-        other.installed_ = false;
+        (void)uninstall();
+        slot_hook_ = std::move(other.slot_hook_);
     }
     return *this;
 }
@@ -84,70 +131,34 @@ bool VtableHook::install(void* object,
                          void* detour,
                          void** out_original) noexcept
 {
-    if (out_original != nullptr)
-        *out_original = nullptr;
-
-    if (installed_ || object == nullptr || detour == nullptr)
-        return false;
-
-    void** vtable = *reinterpret_cast<void***>(object);
-    if (vtable == nullptr)
-        return false;
-
-    void** slot = &vtable[slot_index];
-    void* current = *slot;
-    if (current == nullptr)
-        return false;
-
-    DWORD old_protect = 0;
-    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protect))
-        return false;
-
-    if (out_original != nullptr)
-        *out_original = current;
-
-    void* previous = InterlockedExchangePointer(slot, detour);
-
-    DWORD restore_protect = 0;
-    (void)VirtualProtect(slot, sizeof(void*), old_protect, &restore_protect);
-
-    vtable_ = vtable;
-    slot_index_ = slot_index;
-    original_ = previous;
-    installed_ = true;
-    if (out_original != nullptr)
-        *out_original = previous;
-
-    return true;
+    return slot_hook_.install(
+        object, slot_index, detour, out_original, &kWin32ProtectOps);
 }
 
-void VtableHook::uninstall() noexcept
+VtableSlotUninstallResult VtableHook::uninstall() noexcept
 {
-    if (!installed_ || vtable_ == nullptr)
-        return;
-
-    void** slot = &vtable_[slot_index_];
-    DWORD old_protect = 0;
-    if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protect)) {
-        (void)InterlockedExchangePointer(slot, original_);
-        DWORD restore_protect = 0;
-        (void)VirtualProtect(slot, sizeof(void*), old_protect, &restore_protect);
+    const std::size_t slot_index = slot_hook_.slot_index();
+    const VtableSlotUninstallResult result = slot_hook_.uninstall(&kWin32ProtectOps);
+    if (result.status == VtableUninstallStatus::chained_preserved ||
+        result.status == VtableUninstallStatus::protect_failed) {
+        log_vtable_uninstall_warning(result, slot_index);
     }
-
-    vtable_ = nullptr;
-    slot_index_ = 0;
-    original_ = nullptr;
-    installed_ = false;
+    return result;
 }
 
 bool VtableHook::installed() const noexcept
 {
-    return installed_;
+    return slot_hook_.installed();
 }
 
 void* VtableHook::original() const noexcept
 {
-    return original_;
+    return slot_hook_.original();
+}
+
+void* VtableHook::detour() const noexcept
+{
+    return slot_hook_.detour();
 }
 
 Dx12SwapChainHook::~Dx12SwapChainHook() noexcept
@@ -188,7 +199,15 @@ HRESULT Dx12SwapChainHook::install(IDXGISwapChain3* swap_chain,
                                       resize_buffers_vtable_slot,
                                       reinterpret_cast<void*>(&detour_resize_buffers),
                                       &orig_resize)) {
-        present_hook_.uninstall();
+        const VtableSlotUninstallResult rollback = present_hook_.uninstall();
+        if (rollback.status == VtableUninstallStatus::restored) {
+            g_original_present = nullptr;
+        } else {
+            core.log(VISE_LOG_WARN,
+                     "Dx12SwapChainHook::install: Present vtable slot could not be "
+                     "restored during rollback; keeping pass-through target valid");
+        }
+        g_original_resize_buffers = nullptr;
         overlay_.detach();
         return E_FAIL;
     }
@@ -210,9 +229,32 @@ void Dx12SwapChainHook::uninstall() noexcept
         return;
 
     // Restore both vtable slots before detaching the overlay so no concurrent
-    // Present or ResizeBuffers call enters a detached host.
-    present_hook_.uninstall();
-    resize_buffers_hook_.uninstall();
+    // Present or ResizeBuffers call enters a detached host. CAS leaves any
+    // chained third-party hook untouched.
+    const VtableSlotUninstallResult present_res = present_hook_.uninstall();
+    const VtableSlotUninstallResult resize_res = resize_buffers_hook_.uninstall();
+
+    if (core_ != nullptr) {
+        if (present_res.status == VtableUninstallStatus::chained_preserved) {
+            core_->log(VISE_LOG_WARN,
+                       "Dx12SwapChainHook::uninstall: Present vtable slot has a "
+                       "chained hook; leaving slot intact and keeping pass-through");
+        } else if (present_res.status == VtableUninstallStatus::protect_failed) {
+            core_->log(VISE_LOG_WARN,
+                       "Dx12SwapChainHook::uninstall: VirtualProtect failed while "
+                       "restoring Present vtable slot");
+        }
+
+        if (resize_res.status == VtableUninstallStatus::chained_preserved) {
+            core_->log(VISE_LOG_WARN,
+                       "Dx12SwapChainHook::uninstall: ResizeBuffers vtable slot has "
+                       "a chained hook; leaving slot intact and keeping pass-through");
+        } else if (resize_res.status == VtableUninstallStatus::protect_failed) {
+            core_->log(VISE_LOG_WARN,
+                       "Dx12SwapChainHook::uninstall: VirtualProtect failed while "
+                       "restoring ResizeBuffers vtable slot");
+        }
+    }
 
     if (g_active_hook == this)
         g_active_hook = nullptr;
@@ -221,6 +263,14 @@ void Dx12SwapChainHook::uninstall() noexcept
     while (g_active_detours > 0u && g_detour_thread_id != current_tid) {
         (void)SleepConditionVariableSRW(&g_detour_cv, &g_hook_lock, INFINITE, 0);
     }
+
+    // Only clear the global original pointers when our CAS actually removed our
+    // detour from the vtable. If a third-party hook chained on top, keep the
+    // original target valid so our thunk remains a safe pass-through.
+    if (present_res.status == VtableUninstallStatus::restored)
+        g_original_present = nullptr;
+    if (resize_res.status == VtableUninstallStatus::restored)
+        g_original_resize_buffers = nullptr;
 
     installed_.store(false, std::memory_order_release);
     swap_chain_ = nullptr;

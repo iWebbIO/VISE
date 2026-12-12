@@ -35,6 +35,8 @@ using Microsoft::WRL::ComPtr;
 using vise::core::Dx12FrameStats;
 using vise::core::Dx12SwapChainHook;
 using vise::core::VtableHook;
+using vise::core::VtableSlotUninstallResult;
+using vise::core::VtableUninstallStatus;
 using vise::offline::Core;
 using vise::offline::PluginLoadError;
 
@@ -103,6 +105,15 @@ int WINAPI synthetic_compute_detour(SyntheticInterface* self, int value)
 {
     ++g_synthetic_detour_calls;
     return g_synthetic_original(self, value) + 100;
+}
+
+SyntheticComputeFn g_chained_next = nullptr;
+int g_chained_detour_calls = 0;
+
+int WINAPI synthetic_chained_detour(SyntheticInterface* self, int value)
+{
+    ++g_chained_detour_calls;
+    return g_chained_next(self, value) + 1000;
 }
 
 // Prevent /O2 devirtualization so calls always dispatch through the vtable.
@@ -182,17 +193,67 @@ int run_synthetic_vtable_test()
         return fail("synthetic hook stopped working after VtableHook move");
     }
 
-    moved_hook.uninstall();
-    if (moved_hook.installed() || moved_hook.original() != nullptr)
-        return fail("VtableHook still reported installed after uninstall");
+    const VtableSlotUninstallResult uninstall_res = moved_hook.uninstall();
+    if (uninstall_res.status != VtableUninstallStatus::restored ||
+        moved_hook.installed() || moved_hook.original() != nullptr) {
+        return fail("VtableHook still reported installed or did not report restored after uninstall");
+    }
 
     // Idempotent second uninstall.
-    moved_hook.uninstall();
+    const VtableSlotUninstallResult second_res = moved_hook.uninstall();
+    if (second_res.status != VtableUninstallStatus::not_installed)
+        return fail("second VtableHook::uninstall did not return not_installed");
 
     if (invoke_synthetic_compute(base_ptr, 5) != 15 ||
         g_synthetic_detour_calls != 2 ||
         impl.compute_calls != 4) {
         return fail("synthetic call after uninstall did not restore original behavior");
+    }
+
+    // Chained third-party hook on top of VtableHook: uninstall must preserve
+    // the third-party hook instead of clobbering the vtable slot.
+    VtableHook first_hook;
+    VtableHook chained_hook;
+    void* first_orig = nullptr;
+    void* chained_orig = nullptr;
+    g_chained_next = nullptr;
+    g_chained_detour_calls = 0;
+
+    if (!first_hook.install(base_ptr, 0u, reinterpret_cast<void*>(&synthetic_compute_detour), &first_orig))
+        return fail("chained synthetic test: first VtableHook::install failed");
+    g_synthetic_original = reinterpret_cast<SyntheticComputeFn>(first_orig);
+
+    if (!chained_hook.install(base_ptr, 0u, reinterpret_cast<void*>(&synthetic_chained_detour), &chained_orig))
+        return fail("chained synthetic test: chained VtableHook::install failed");
+    g_chained_next = reinterpret_cast<SyntheticComputeFn>(chained_orig);
+
+    const VtableSlotUninstallResult chained_res = first_hook.uninstall();
+    if (chained_res.status != VtableUninstallStatus::chained_preserved ||
+        chained_res.observed != reinterpret_cast<void*>(&synthetic_chained_detour) ||
+        first_hook.installed()) {
+        return fail("chained synthetic test: uninstall did not preserve chained hook");
+    }
+
+    // Chained hook must still run cleanly through the preserved chain.
+    if (invoke_synthetic_compute(base_ptr, 5) != 1115 || g_chained_detour_calls != 1)
+        return fail("chained synthetic test: preserved chain did not execute");
+
+    // Now uninstall the outer chained hook and manually restore slot 0 so the
+    // synthetic vtable is left in its original state.
+    const VtableSlotUninstallResult outer_res = chained_hook.uninstall();
+    if (outer_res.status != VtableUninstallStatus::restored)
+        return fail("chained synthetic test: outer hook uninstall did not restore inner detour");
+
+    // Restore original slot 0 from inner detour back to first_orig.
+    void** vtable = *reinterpret_cast<void***>(base_ptr);
+    DWORD old_protect = 0;
+    if (VirtualProtect(&vtable[0], sizeof(void*), PAGE_READWRITE, &old_protect)) {
+        (void)InterlockedCompareExchangePointer(
+            static_cast<PVOID volatile*>(&vtable[0]),
+            first_orig,
+            reinterpret_cast<void*>(&synthetic_compute_detour));
+        DWORD restore_protect = 0;
+        (void)VirtualProtect(&vtable[0], sizeof(void*), old_protect, &restore_protect);
     }
 
     return 0;

@@ -97,6 +97,12 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.inline_hook COMMAND vise_inline_hook_tests)
     set_tests_properties(vise.offline.core.inline_hook PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_vtable_hook_portable_tests vtable_hook_portable_tests.cpp)
+    target_link_libraries(vise_vtable_hook_portable_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_vtable_hook_portable_tests)
+    add_test(NAME vise.offline.core.vtable_hook COMMAND vise_vtable_hook_portable_tests)
+    set_tests_properties(vise.offline.core.vtable_hook PROPERTIES TIMEOUT 15)
+
     add_executable(vise_game_ui_tests game_ui_tests.cpp)
     target_link_libraries(vise_game_ui_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_game_ui_tests)
