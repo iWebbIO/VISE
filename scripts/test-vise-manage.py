@@ -1255,6 +1255,56 @@ class ViseManageTests(unittest.TestCase):
                 self.assertEqual(mod.main(["test", str(mod_dir), "--repo", str(repo), "--runner", missing]), 2)
                 run.assert_not_called()
 
+            # --json and --junit are forwarded cleanly.
+            junit_file = Path(tmp) / "out" / "junit.xml"
+            with patch.object(mod.subprocess, "run") as run:
+                run.return_value = subprocess.CompletedProcess([], 0)
+                rc = mod.main(
+                    [
+                        "test",
+                        str(mod_dir),
+                        "--repo",
+                        str(repo),
+                        "--runner",
+                        str(chosen),
+                        "--json",
+                        "-",
+                        "--junit",
+                        str(junit_file),
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                cmd = run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--json") + 1], "-")
+            self.assertEqual(Path(cmd[cmd.index("--junit") + 1]), junit_file.resolve())
+
+            # _snapshot_luau_tree tracks .luau changes and ignores dot-folders like .data/.
+            (mod_dir / "main.luau").write_text("vise.log('v1')\n", encoding="utf-8")
+            (mod_dir / ".data").mkdir()
+            (mod_dir / ".data" / "ignored.luau").write_text("x\n", encoding="utf-8")
+            snap1 = mod._snapshot_luau_tree(mod_dir)
+            self.assertEqual(len(snap1), 1)
+            (mod_dir / "main.luau").write_text("vise.log('v2_longer')\n", encoding="utf-8")
+            snap2 = mod._snapshot_luau_tree(mod_dir)
+            self.assertNotEqual(snap1, snap2)
+
+            # --watch re-runs when a .luau file changes.
+            calls = []
+
+            def fake_run(cmd_list, check=False):
+                calls.append(cmd_list)
+                return subprocess.CompletedProcess([], 0)
+
+            def fake_sleep(_interval):
+                (mod_dir / "main.luau").write_text("vise.log('v3_changed_again')\n", encoding="utf-8")
+
+            with patch.object(mod.subprocess, "run", side_effect=fake_run), patch.object(
+                mod.time, "sleep", side_effect=fake_sleep
+            ):
+                rc = mod._run_mod_test_watch([str(chosen), str(mod_dir)], mod_dir, None, poll_interval=0.01, max_runs=2)
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(calls), 2)
+
     def test_validate_forwards_max_source_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             big = Path(tmp) / "big.luau"

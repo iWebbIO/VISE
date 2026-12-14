@@ -6522,10 +6522,68 @@ def find_mod_test_runner(repo_root: Path, explicit: Optional[str] = None) -> Pat
     ]
     if built:
         return max(built, key=lambda p: p.stat().st_mtime)
+    on_path = shutil.which(MOD_TEST_EXE)
+    if on_path:
+        path = Path(on_path).resolve()
+        if path.is_file():
+            return path
     raise CliError(
         "vise-mod-test was not found. Build VISE with -DVISE_BUILD_LUAU_PLUGIN=ON "
         "(it is built next to the Luau plugin), or pass --runner <path>."
     )
+
+
+def _snapshot_luau_tree(mod_dir: Path, tests_dir: Optional[Path] = None) -> Dict[str, Tuple[int, int]]:
+    """Return {posix_path: (mtime_ns, size)} for all .luau files in mod_dir/tests_dir."""
+    roots = [mod_dir]
+    if tests_dir is not None and tests_dir.is_dir():
+        try:
+            tests_dir.relative_to(mod_dir)
+        except ValueError:
+            roots.append(tests_dir)
+    snapshot: Dict[str, Tuple[int, int]] = {}
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for fname in sorted(filenames):
+                if not fname.endswith(".luau"):
+                    continue
+                fpath = Path(dirpath) / fname
+                try:
+                    st = fpath.stat()
+                except OSError:
+                    continue
+                snapshot[fpath.as_posix()] = (st.st_mtime_ns, st.st_size)
+    return snapshot
+
+
+def _run_mod_test_watch(
+    cmd: List[str],
+    mod_dir: Path,
+    tests_dir: Optional[Path],
+    poll_interval: float = 0.25,
+    max_runs: Optional[int] = None,
+) -> int:
+    last_rc = 0
+    runs = 0
+    prev = _snapshot_luau_tree(mod_dir, tests_dir)
+    try:
+        while True:
+            proc = subprocess.run(cmd, check=False)
+            last_rc = int(proc.returncode)
+            runs += 1
+            if max_runs is not None and runs >= max_runs:
+                return last_rc
+            print("[watch] Waiting for .luau changes (Ctrl+C to stop)...", flush=True)
+            while True:
+                time.sleep(poll_interval)
+                curr = _snapshot_luau_tree(mod_dir, tests_dir)
+                if curr != prev:
+                    prev = curr
+                    print("\n[watch] Change detected; re-running tests...", flush=True)
+                    break
+    except KeyboardInterrupt:
+        return last_rc
 
 
 def cmd_test(args: argparse.Namespace) -> int:
@@ -6542,8 +6600,10 @@ def cmd_test(args: argparse.Namespace) -> int:
     natives = repo_root / "profiles" / "natives.1.0.2.1.json"
     if natives.is_file():
         cmd.extend(["--natives", str(natives)])
+    tests_dir: Optional[Path] = None
     if args.tests:
-        cmd.extend(["--tests", str(Path(args.tests).resolve())])
+        tests_dir = Path(args.tests).resolve()
+        cmd.extend(["--tests", str(tests_dir)])
     if args.filter:
         cmd.extend(["--filter", args.filter])
     if args.seconds is not None:
@@ -6552,6 +6612,14 @@ def cmd_test(args: argparse.Namespace) -> int:
         cmd.append("--verbose")
     if args.keep:
         cmd.append("--keep")
+    if getattr(args, "json_out", None):
+        json_arg = "-" if args.json_out == "-" else str(Path(args.json_out).resolve())
+        cmd.extend(["--json", json_arg])
+    if getattr(args, "junit_out", None):
+        cmd.extend(["--junit", str(Path(args.junit_out).resolve())])
+
+    if getattr(args, "watch", False):
+        return _run_mod_test_watch(cmd, mod_dir, tests_dir)
 
     proc = subprocess.run(cmd, check=False)
     return int(proc.returncode)
@@ -7655,6 +7723,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_test.add_argument("--verbose", action="store_true", help="Also print the scripts' vise.log lines.")
     p_test.add_argument("--keep", action="store_true", help="Keep each test's temporary copy of the mod.")
+    p_test.add_argument("--json", dest="json_out", default=None, help="Write JSON test report to <path> (or '-' for stdout).")
+    p_test.add_argument("--junit", dest="junit_out", default=None, help="Write JUnit XML test report to <path>.")
+    p_test.add_argument("--watch", action="store_true", help="Re-run tests automatically when .luau files change.")
     p_test.add_argument("--runner", default=None, help="Path to vise-mod-test (default: found in the VISE build).")
     p_test.add_argument("--repo", default=None, help="Optional path to the VISE repository or bundle root.")
     p_test.set_defaults(func=cmd_test)
