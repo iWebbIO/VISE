@@ -1,0 +1,20 @@
+--!strict
+local T = require("vise_test")
+local Debug = require("debug_draw")
+
+T.test("debug_draw queues primitives and watch values cleanly", function()
+    T.equal(Debug.enabled(), true)
+    Debug.line({ 0, 0, 0 }, { 10, 20, 30 })
+    Debug.box({ 1, 2, 3 }, 2.0)
+    Debug.sphere({ 4, 5, 6 }, 1.5)
+    Debug.point({ 7, 8, 9 })
+    Debug.text({ 1, 2, 3 }, "marker")
+    Debug.watch("speed", 88.5)
+    Debug.unwatch("speed")
+
+    Debug.set_enabled(false)
+    T.equal(Debug.enabled(), false)
+    Debug.set_enabled(true)
+    T.equal(Debug.enabled(), true)
+    Debug.clear()
+end)
