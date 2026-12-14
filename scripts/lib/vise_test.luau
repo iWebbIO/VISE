@@ -168,6 +168,49 @@ function T.fake_out_buf(native: string, arg_index: number, kind: string, ...: an
     ask("vise_test:fake_out_buf", { native = native, arg = arg_index, kind = kind, values = packed })
 end
 
+-- Makes `native` return successive scripted results on each call, clamping to the last
+-- entry once exhausted. Each element of `results` may be a scalar, a `{ x, y, z }` vec3
+-- table, or a list of values matching `kind`.
+function T.fake_seq(native: string, kind: string, results: { any })
+    local packed_steps: { { any } } = {}
+    for _, step in results do
+        local row: { any } = {}
+        if type(step) == "table" then
+            if step.x ~= nil or step.y ~= nil or step.z ~= nil then
+                table.insert(row, step.x or step[1])
+                table.insert(row, step.y or step[2])
+                table.insert(row, step.z or step[3])
+            else
+                for _, elem in step do
+                    if type(elem) == "table" and (elem.x ~= nil or elem.y ~= nil or elem.z ~= nil) then
+                        table.insert(row, elem.x or elem[1])
+                        table.insert(row, elem.y or elem[2])
+                        table.insert(row, elem.z or elem[3])
+                    else
+                        table.insert(row, elem)
+                    end
+                end
+            end
+        else
+            table.insert(row, step)
+        end
+        table.insert(packed_steps, row)
+    end
+    ask("vise_test:fake_seq", { native = native, kind = kind, results = packed_steps })
+end
+
+-- Returns captured non-internal vise.events emitted since the last reset/clear, oldest first.
+-- Pass `name` to filter to a specific event name. Each entry is `{ name = string, payload = any }`.
+function T.events(name: string?): { { name: string, payload: any } }
+    local answer = ask("vise_test:events", { name = name or "" })
+    return answer.events or {}
+end
+
+-- Clears captured events without resetting native fakes or recorded calls.
+function T.clear_events()
+    ask("vise_test:clear_events", {})
+end
+
 -- Back to answering with zeros.
 function T.unfake(native: string)
     ask("vise_test:unfake", { native = native })

@@ -69,6 +69,7 @@ constexpr std::size_t max_log_lines = 4096;
 constexpr std::size_t max_captured_str_bytes = 1024;
 constexpr std::size_t max_captured_buf_bytes = 64;
 constexpr std::size_t max_out_buf_bytes = 1024;
+constexpr std::size_t max_captured_events = 256;
 constexpr const char* test_prefix = "vise_test__";
 
 std::string utf8(const fs::path& path)
@@ -430,8 +431,15 @@ struct FakeNative {
     std::string name;
     bool faked = false;
     std::vector<uint64_t> returns;
+    std::vector<std::vector<uint64_t>> return_sequence;
+    std::size_t sequence_cursor = 0;
     std::vector<OutBufWrite> out_bufs;
     std::deque<RecordedCall> calls;
+};
+
+struct RecordedEvent {
+    std::string name;
+    std::string payload_json;
 };
 
 struct Result {
@@ -468,7 +476,8 @@ constexpr std::pair<uint64_t, const char*> vise_builtin_natives[] = {
 // The events vise_test sends; Game keeps one subscription for each.
 constexpr const char* test_events[] = {"vise_test:fake",   "vise_test:unfake", "vise_test:reset",
                                        "vise_test:calls",  "vise_test:logged", "vise_test:result",
-                                       "vise_test:done",   "vise_test:key",    "vise_test:pad",   "vise_test:fake_out_buf"};
+                                       "vise_test:done",   "vise_test:key",    "vise_test:pad",   "vise_test:fake_out_buf",
+                                       "vise_test:fake_seq", "vise_test:events", "vise_test:clear_events"};
 
 struct Game {
     std::vector<std::unique_ptr<FakeNative>> natives;
@@ -476,6 +485,7 @@ struct Game {
     std::vector<std::string> logs;
     std::vector<std::string> script_errors;
     std::vector<Result> results;
+    std::deque<RecordedEvent> captured_events;
     bool done = false;
     bool verbose = false;
     bool error_detail = false; // the last error line began a script failure
@@ -494,12 +504,15 @@ struct Game {
             (void)set_test_pad(vise::view(std::string_view{}), 0.0f);
     }
     vise_handle_t subscriptions[std::size(test_events)]{};
+    vise_handle_t wildcard_subscription{};
 
     void reset_fakes()
     {
         for (auto& n : natives) {
             n->faked = false;
             n->returns.clear();
+            n->return_sequence.clear();
+            n->sequence_cursor = 0;
             n->out_bufs.clear();
             n->calls.clear();
         }
@@ -547,7 +560,15 @@ vise_status_t fake_native(void* user, vise::core::NativeCallContext& ctx) noexce
             }
         }
     }
-    if (native.faked) {
+    if (!native.return_sequence.empty()) {
+        const std::size_t idx = std::min(native.sequence_cursor, native.return_sequence.size() - 1u);
+        const auto& seq = native.return_sequence[idx];
+        if (native.sequence_cursor + 1u < native.return_sequence.size())
+            ++native.sequence_cursor;
+        ctx.return_count = static_cast<uint32_t>(seq.size());
+        for (std::size_t i = 0; i < seq.size(); ++i)
+            ctx.returns[i] = seq[i];
+    } else if (native.faked) {
         ctx.return_count = static_cast<uint32_t>(native.returns.size());
         for (std::size_t i = 0; i < native.returns.size(); ++i)
             ctx.returns[i] = native.returns[i];
@@ -643,6 +664,8 @@ void on_test_event(void* user, vise_str_view_t name_view, vise_str_view_t payloa
             }
             native->faked = true;
             native->returns = std::move(cells);
+            native->return_sequence.clear();
+            native->sequence_cursor = 0;
             reply(game, DataValue(DataObject{}));
         } else if (name == "vise_test:unfake") {
             const auto native_name = text_field(payload, "native");
@@ -653,6 +676,8 @@ void on_test_event(void* user, vise_str_view_t name_view, vise_str_view_t payloa
             }
             native->faked = false;
             native->returns.clear();
+            native->return_sequence.clear();
+            native->sequence_cursor = 0;
             native->out_bufs.clear();
             reply(game, DataValue(DataObject{}));
         } else if (name == "vise_test:fake_out_buf") {
@@ -728,9 +753,68 @@ void on_test_event(void* user, vise_str_view_t name_view, vise_str_view_t payloa
                 return;
             }
             reply(game, DataValue(DataObject{}));
+        } else if (name == "vise_test:fake_seq") {
+            const auto native_name = text_field(payload, "native");
+            auto* native = find_native(game, native_name);
+            if (native == nullptr) {
+                reply_error(game, "unknown native '" + native_name + "'");
+                return;
+            }
+            const auto* results_field = field(payload, "results");
+            if (results_field == nullptr || !results_field->is_array() ||
+                std::get<DataArray>(results_field->value).empty()) {
+                reply_error(game, native_name + ": fake_seq needs a non-empty array of results");
+                return;
+            }
+            const auto kind = text_field(payload, "kind");
+            std::vector<std::vector<uint64_t>> encoded;
+            for (const auto& entry : std::get<DataArray>(results_field->value)) {
+                DataArray step_values;
+                if (entry.is_array()) {
+                    step_values = std::get<DataArray>(entry.value);
+                } else {
+                    step_values.push_back(entry);
+                }
+                std::vector<uint64_t> cells;
+                std::string error;
+                if (!encode_returns(kind, step_values, cells, error)) {
+                    reply_error(game, native_name + ": " + error);
+                    return;
+                }
+                encoded.push_back(std::move(cells));
+            }
+            native->faked = true;
+            native->returns.clear();
+            native->return_sequence = std::move(encoded);
+            native->sequence_cursor = 0;
+            reply(game, DataValue(DataObject{}));
+        } else if (name == "vise_test:events") {
+            const auto filter_name = text_field(payload, "name");
+            DataArray out_events;
+            for (const auto& ev : game.captured_events) {
+                if (!filter_name.empty() && ev.name != filter_name)
+                    continue;
+                DataObject item;
+                item["name"] = DataValue(ev.name);
+                if (!ev.payload_json.empty()) {
+                    DataValue parsed;
+                    if (vise::luau::parse_json(ev.payload_json, parsed, VISE_EVENT_MAX_PAYLOAD_BYTES))
+                        item["payload"] = std::move(parsed);
+                    else
+                        item["payload"] = DataValue(ev.payload_json);
+                }
+                out_events.emplace_back(std::move(item));
+            }
+            DataObject o;
+            o["events"] = DataValue(std::move(out_events));
+            reply(game, DataValue(std::move(o)));
+        } else if (name == "vise_test:clear_events") {
+            game.captured_events.clear();
+            reply(game, DataValue(DataObject{}));
         } else if (name == "vise_test:reset") {
             game.reset_fakes();
             game.reset_input();
+            game.captured_events.clear();
             reply(game, DataValue(DataObject{}));
         } else if (name == "vise_test:calls") {
             const auto native_name = text_field(payload, "native");
@@ -778,6 +862,24 @@ void on_test_event(void* user, vise_str_view_t name_view, vise_str_view_t payloa
     }
 }
 
+void on_any_event(void* user, vise_str_view_t name_view, vise_str_view_t payload_view) noexcept
+{
+    auto& game = *static_cast<Game*>(user);
+    try {
+        const std::string_view name(name_view.data ? name_view.data : "", name_view.len);
+        if (name.starts_with("vise_test:"))
+            return;
+        if (game.captured_events.size() >= max_captured_events)
+            game.captured_events.pop_front();
+        RecordedEvent ev;
+        ev.name = std::string(name);
+        if (payload_view.data != nullptr && payload_view.len > 0u)
+            ev.payload_json.assign(payload_view.data, payload_view.len);
+        game.captured_events.push_back(std::move(ev));
+    } catch (...) {
+    }
+}
+
 vise_status_t VISE_CALL fake_game_init(const vise_host_api_v1* host, vise_plugin_info_v1* info) noexcept
 {
     const vise::Host api(host);
@@ -794,6 +896,10 @@ vise_status_t VISE_CALL fake_game_init(const vise_host_api_v1* host, vise_plugin
             st != VISE_OK)
             return st;
     }
+    if (const auto st = api.subscribe_event("*", on_any_event, active_game,
+                                            &active_game->wildcard_subscription);
+        st != VISE_OK)
+        return st;
     return VISE_OK;
 }
 
@@ -807,6 +913,9 @@ void VISE_CALL fake_game_shutdown(const vise_host_api_v1* host) noexcept
             (void)api.unsubscribe_event(handle);
         handle = {};
     }
+    if (vise_handle_valid(active_game->wildcard_subscription))
+        (void)api.unsubscribe_event(active_game->wildcard_subscription);
+    active_game->wildcard_subscription = {};
     active_game->host = nullptr;
 }
 
