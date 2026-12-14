@@ -69,6 +69,8 @@ jobs:
           export ASAN_OPTIONS="detect_leaks=1:handle_segv=0:handle_sigfpe=0:allow_user_segv_handler=1:abort_on_error=1:halt_on_error=1"
           export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1:suppressions=$PWD/build-asan/ubsan.supp"
           ctest --test-dir build-asan --output-on-failure --no-tests=error
+          # Verify the cross-platform mod test runner passed under sanitizers.
+          ctest --test-dir build-asan -R '^vise\.offline\.mod_test\.runner$' --output-on-failure --no-tests=error
           # Run an extended deterministic parser fuzz pass under ASan + UBSan + LSan.
           ./build-asan/tests/fuzz/vise_parser_fuzz_tests --iterations 50000
 

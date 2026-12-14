@@ -129,15 +129,25 @@ if(DEFINED WORK)
 endif()
 
 if(DEFINED SCAFFOLD AND DEFINED WORK)
-    find_program(POWERSHELL NAMES pwsh powershell REQUIRED)
     file(REMOVE_RECURSE "${WORK}")
-    execute_process(
-        COMMAND "${POWERSHELL}" -NoProfile -ExecutionPolicy Bypass -File "${SCAFFOLD}"
-            -Name "Starter Mod" -Language luau -OutDir "${WORK}"
-        RESULT_VARIABLE exit_code
-        OUTPUT_VARIABLE out
-        ERROR_VARIABLE err
-    )
+    if(SCAFFOLD MATCHES "\\.sh$")
+        find_program(BASH_EXE NAMES bash REQUIRED)
+        execute_process(
+            COMMAND "${BASH_EXE}" "${SCAFFOLD}" --name "Starter Mod" --lang luau --out "${WORK}"
+            RESULT_VARIABLE exit_code
+            OUTPUT_VARIABLE out
+            ERROR_VARIABLE err
+        )
+    else()
+        find_program(POWERSHELL NAMES pwsh powershell REQUIRED)
+        execute_process(
+            COMMAND "${POWERSHELL}" -NoProfile -ExecutionPolicy Bypass -File "${SCAFFOLD}"
+                -Name "Starter Mod" -Language luau -OutDir "${WORK}"
+            RESULT_VARIABLE exit_code
+            OUTPUT_VARIABLE out
+            ERROR_VARIABLE err
+        )
+    endif()
     if(NOT exit_code EQUAL 0)
         message(FATAL_ERROR "the Luau scaffold failed (${exit_code})\n${out}\n${err}")
     endif()
