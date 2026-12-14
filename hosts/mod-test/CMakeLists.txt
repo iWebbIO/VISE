@@ -1,6 +1,7 @@
 # vise-mod-test: runs a Luau mod's tests offline against a fake game (`vise-manage test`).
 add_executable(vise_mod_test
     main.cpp
+    "${PROJECT_SOURCE_DIR}/plugins/luau/src/guarded_read.cpp"
     "${PROJECT_SOURCE_DIR}/plugins/luau/src/storage.cpp"
 )
 target_compile_features(vise_mod_test PRIVATE cxx_std_20)

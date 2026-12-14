@@ -144,6 +144,30 @@ function T.fake(native: string, kind: string, ...: any)
     ask("vise_test:fake", { native = native, kind = kind, values = packed })
 end
 
+-- Writes typed values into a `buf` out-parameter at 1-based argument slot `arg_index`
+-- whenever `native` is called. `kind` accepts i32, u32, i64, u64, f32, b, v3, str, or bytes.
+function T.fake_out_buf(native: string, arg_index: number, kind: string, ...: any)
+    local list = values(...)
+    local packed: { any } = {}
+    for i = 1, (list :: any).n do
+        local v = list[i]
+        if type(v) == "table" then
+            if v.x ~= nil or v.y ~= nil or v.z ~= nil then
+                table.insert(packed, v.x or v[1])
+                table.insert(packed, v.y or v[2])
+                table.insert(packed, v.z or v[3])
+            else
+                for j = 1, #v do
+                    table.insert(packed, v[j])
+                end
+            end
+        else
+            table.insert(packed, v)
+        end
+    end
+    ask("vise_test:fake_out_buf", { native = native, arg = arg_index, kind = kind, values = packed })
+end
+
 -- Back to answering with zeros.
 function T.unfake(native: string)
     ask("vise_test:unfake", { native = native })

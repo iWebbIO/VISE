@@ -24,6 +24,7 @@
 #include <vise.hpp>
 #include <vise_luau.h>
 
+#include "../../plugins/luau/src/guarded_read.hpp"
 #include "../../plugins/luau/src/storage.hpp"
 
 #include <algorithm>
@@ -33,6 +34,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -64,6 +66,9 @@ using vise::luau::DataValue;
 constexpr std::size_t max_recorded_calls = 64;
 constexpr std::size_t max_reply_calls = 64;
 constexpr std::size_t max_log_lines = 4096;
+constexpr std::size_t max_captured_str_bytes = 1024;
+constexpr std::size_t max_captured_buf_bytes = 64;
+constexpr std::size_t max_out_buf_bytes = 1024;
 constexpr const char* test_prefix = "vise_test__";
 
 std::string utf8(const fs::path& path)
@@ -223,10 +228,124 @@ bool encode_returns(std::string_view kind, const DataArray& values, std::vector<
     return true;
 }
 
+struct RecordedCall {
+    std::vector<uint64_t> cells;
+    std::map<std::size_t, std::string> strings;
+    std::map<std::size_t, std::vector<uint8_t>> bufs;
+};
+
+struct OutBufWrite {
+    std::size_t slot = 0;
+    std::vector<uint8_t> bytes;
+};
+
+bool encode_out_buf(std::string_view kind, const DataArray& values, std::vector<uint8_t>& out,
+                    std::string& error)
+{
+    out.clear();
+    const auto append_le = [&](auto val) {
+        const auto* raw = reinterpret_cast<const uint8_t*>(&val);
+        out.insert(out.end(), raw, raw + sizeof(val));
+    };
+    std::size_t next = 0;
+    const auto number = [&](double& v_out) -> bool {
+        if (next >= values.size()) {
+            error = "fewer values than the types '" + std::string(kind) + "' need";
+            return false;
+        }
+        const auto& v = values[next++];
+        if (v.is_bool()) {
+            v_out = std::get<bool>(v.value) ? 1.0 : 0.0;
+            return true;
+        }
+        if (!v.is_number() || !std::isfinite(std::get<double>(v.value))) {
+            error = "value " + std::to_string(next) + " must be a number";
+            return false;
+        }
+        v_out = std::get<double>(v.value);
+        return true;
+    };
+    const auto types = split_types(kind);
+    if (types.size() == 1u && types[0] == "bytes") {
+        for (const auto& v : values) {
+            if (!v.is_number() || !std::isfinite(std::get<double>(v.value))) {
+                error = "bytes values must be numbers 0..255";
+                return false;
+            }
+            const double d = std::get<double>(v.value);
+            if (d < 0.0 || d > 255.0) {
+                error = "bytes values must be in 0..255";
+                return false;
+            }
+            out.push_back(static_cast<uint8_t>(d));
+        }
+        if (out.size() > max_out_buf_bytes) {
+            error = "out-buffer payload exceeds " + std::to_string(max_out_buf_bytes) + " bytes";
+            return false;
+        }
+        return true;
+    }
+    for (const auto& type : types) {
+        double a = 0, b = 0, c = 0;
+        if (type == "i32" || type == "int") {
+            if (!number(a))
+                return false;
+            append_le(static_cast<int32_t>(a));
+        } else if (type == "u32") {
+            if (!number(a))
+                return false;
+            append_le(static_cast<uint32_t>(a));
+        } else if (type == "i64") {
+            if (!number(a))
+                return false;
+            append_le(static_cast<int64_t>(a));
+        } else if (type == "u64") {
+            if (!number(a))
+                return false;
+            append_le(static_cast<uint64_t>(a));
+        } else if (type == "f32" || type == "float") {
+            if (!number(a))
+                return false;
+            append_le(static_cast<float>(a));
+        } else if (type == "b" || type == "bool") {
+            if (!number(a))
+                return false;
+            append_le(static_cast<uint32_t>(a != 0.0 ? 1u : 0u));
+        } else if (type == "v3" || type == "vec3") {
+            if (!number(a) || !number(b) || !number(c))
+                return false;
+            append_le(static_cast<float>(a));
+            append_le(static_cast<float>(b));
+            append_le(static_cast<float>(c));
+        } else if (type == "str" || type == "string") {
+            if (next >= values.size() || !values[next].is_string()) {
+                error = "str out-buffer value must be a string";
+                return false;
+            }
+            const auto& s = std::get<std::string>(values[next++].value);
+            out.insert(out.end(), s.begin(), s.end());
+            out.push_back(0u);
+        } else {
+            error = "unknown out-buffer type '" + type + "' (use i32, u32, i64, u64, f32, b, v3, str or bytes)";
+            return false;
+        }
+    }
+    if (out.size() > max_out_buf_bytes) {
+        error = "out-buffer payload exceeds " + std::to_string(max_out_buf_bytes) + " bytes";
+        return false;
+    }
+    if (next != values.size()) {
+        error = "more values than the types '" + std::string(kind) + "' take";
+        return false;
+    }
+    return true;
+}
+
 // Reads recorded argument cells with a signature's argument types.
-bool decode_args(std::string_view signature, const std::vector<uint64_t>& cells, DataArray& out,
+bool decode_args(std::string_view signature, const RecordedCall& call, DataArray& out,
                  std::string& error)
 {
+    const auto& cells = call.cells;
     std::size_t next = 0;
     out.clear();
     if (signature.empty()) {
@@ -242,8 +361,46 @@ bool decode_args(std::string_view signature, const std::vector<uint64_t>& cells,
             out.emplace_back(static_cast<double>(static_cast<uint32_t>(take())));
         } else if (type == "i64") {
             out.emplace_back(static_cast<double>(static_cast<int64_t>(take())));
-        } else if (type == "u64" || type == "buf" || type == "ptr" || type == "str") {
+        } else if (type == "u64" || type == "ptr") {
             out.emplace_back(static_cast<double>(take()));
+        } else if (type == "str" || type == "string") {
+            const std::size_t slot = next;
+            const uint64_t addr = take();
+            if (const auto it = call.strings.find(slot); it != call.strings.end()) {
+                out.emplace_back(it->second);
+            } else if (addr == 0u) {
+                out.emplace_back(nullptr);
+            } else {
+                out.emplace_back(static_cast<double>(addr));
+            }
+        } else if (type == "buf" || type == "buffer" || type == "sbuf" || type.starts_with("buf:")) {
+            std::size_t want = max_captured_buf_bytes;
+            if (type.starts_with("buf:")) {
+                const auto num = type.substr(4u);
+                char* end = nullptr;
+                const unsigned long parsed = std::strtoul(num.c_str(), &end, 10);
+                if (num.empty() || end == num.c_str() || *end != '\0' || parsed == 0ul ||
+                    parsed > max_captured_buf_bytes) {
+                    error = "invalid buf length in '" + type + "' (use 1.." +
+                            std::to_string(max_captured_buf_bytes) + ")";
+                    return false;
+                }
+                want = static_cast<std::size_t>(parsed);
+            }
+            const std::size_t slot = next;
+            const uint64_t addr = take();
+            if (const auto it = call.bufs.find(slot); it != call.bufs.end()) {
+                DataArray bytes;
+                const std::size_t count = std::min(want, it->second.size());
+                bytes.reserve(count);
+                for (std::size_t b = 0; b < count; ++b)
+                    bytes.emplace_back(static_cast<double>(it->second[b]));
+                out.emplace_back(std::move(bytes));
+            } else if (addr == 0u) {
+                out.emplace_back(nullptr);
+            } else {
+                out.emplace_back(static_cast<double>(addr));
+            }
         } else if (type == "f32" || type == "float") {
             out.emplace_back(from_f32_bits(take()));
         } else if (type == "b" || type == "bool") {
@@ -273,7 +430,8 @@ struct FakeNative {
     std::string name;
     bool faked = false;
     std::vector<uint64_t> returns;
-    std::deque<std::vector<uint64_t>> calls;
+    std::vector<OutBufWrite> out_bufs;
+    std::deque<RecordedCall> calls;
 };
 
 struct Result {
@@ -310,7 +468,7 @@ constexpr std::pair<uint64_t, const char*> vise_builtin_natives[] = {
 // The events vise_test sends; Game keeps one subscription for each.
 constexpr const char* test_events[] = {"vise_test:fake",   "vise_test:unfake", "vise_test:reset",
                                        "vise_test:calls",  "vise_test:logged", "vise_test:result",
-                                       "vise_test:done",   "vise_test:key",    "vise_test:pad"};
+                                       "vise_test:done",   "vise_test:key",    "vise_test:pad",   "vise_test:fake_out_buf"};
 
 struct Game {
     std::vector<std::unique_ptr<FakeNative>> natives;
@@ -342,6 +500,7 @@ struct Game {
         for (auto& n : natives) {
             n->faked = false;
             n->returns.clear();
+            n->out_bufs.clear();
             n->calls.clear();
         }
     }
@@ -353,11 +512,40 @@ vise_status_t fake_native(void* user, vise::core::NativeCallContext& ctx) noexce
 {
     auto& native = *static_cast<FakeNative*>(user);
     try {
-        std::vector<uint64_t> args(ctx.args.begin(), ctx.args.begin() + ctx.arg_count);
+        RecordedCall recorded;
+        recorded.cells.assign(ctx.args.begin(), ctx.args.begin() + ctx.arg_count);
+        char str_buf[max_captured_str_bytes];
+        uint8_t raw_buf[max_captured_buf_bytes];
+        for (std::size_t i = 0; i < ctx.arg_count; ++i) {
+            const uint64_t addr = ctx.args[i];
+            if (addr < 0x10000u)
+                continue;
+            const auto str_read = vise::luau::read_c_string(addr, str_buf, sizeof(str_buf));
+            if (str_read.ok)
+                recorded.strings.emplace(i, std::string(str_buf, str_read.length));
+            // Capture bounded raw bytes for buf arguments, shrinking if near a page end.
+            for (std::size_t probe : {max_captured_buf_bytes, std::size_t{32}, std::size_t{16},
+                                      std::size_t{8}, std::size_t{4}, std::size_t{1}}) {
+                if (vise::luau::read_bytes(addr, raw_buf, probe)) {
+                    recorded.bufs.emplace(i, std::vector<uint8_t>(raw_buf, raw_buf + probe));
+                    break;
+                }
+            }
+        }
         if (native.calls.size() >= max_recorded_calls)
             native.calls.pop_front();
-        native.calls.push_back(std::move(args));
+        native.calls.push_back(std::move(recorded));
     } catch (...) {
+    }
+    for (const auto& out : native.out_bufs) {
+        if (out.slot < ctx.arg_count && !out.bytes.empty() && ctx.args[out.slot] >= 0x10000u) {
+            uint8_t probe[max_out_buf_bytes];
+            if (out.bytes.size() <= sizeof(probe) &&
+                vise::luau::read_bytes(ctx.args[out.slot], probe, out.bytes.size())) {
+                std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(ctx.args[out.slot])),
+                            out.bytes.data(), out.bytes.size());
+            }
+        }
     }
     if (native.faked) {
         ctx.return_count = static_cast<uint32_t>(native.returns.size());
@@ -465,6 +653,46 @@ void on_test_event(void* user, vise_str_view_t name_view, vise_str_view_t payloa
             }
             native->faked = false;
             native->returns.clear();
+            native->out_bufs.clear();
+            reply(game, DataValue(DataObject{}));
+        } else if (name == "vise_test:fake_out_buf") {
+            const auto native_name = text_field(payload, "native");
+            auto* native = find_native(game, native_name);
+            if (native == nullptr) {
+                reply_error(game, "unknown native '" + native_name + "'");
+                return;
+            }
+            const auto* arg_field = field(payload, "arg");
+            if (arg_field == nullptr || !arg_field->is_number()) {
+                reply_error(game, native_name + ": arg index must be a 1-based integer");
+                return;
+            }
+            const double raw_arg = std::get<double>(arg_field->value);
+            if (!std::isfinite(raw_arg) || raw_arg < 1.0 || raw_arg > static_cast<double>(VISE_NATIVE_MAX_ARGS)) {
+                reply_error(game, native_name + ": arg index out of range (1.." +
+                                      std::to_string(VISE_NATIVE_MAX_ARGS) + ")");
+                return;
+            }
+            const auto slot = static_cast<std::size_t>(raw_arg) - 1u;
+            const auto* list = field(payload, "values");
+            const DataArray empty;
+            const auto& values = (list != nullptr && list->is_array()) ? std::get<DataArray>(list->value) : empty;
+            std::vector<uint8_t> bytes;
+            std::string error;
+            if (!encode_out_buf(text_field(payload, "kind"), values, bytes, error)) {
+                reply_error(game, native_name + ": " + error);
+                return;
+            }
+            auto it = std::find_if(native->out_bufs.begin(), native->out_bufs.end(),
+                                   [slot](const OutBufWrite& w) { return w.slot == slot; });
+            if (bytes.empty()) {
+                if (it != native->out_bufs.end())
+                    native->out_bufs.erase(it);
+            } else if (it != native->out_bufs.end()) {
+                it->bytes = std::move(bytes);
+            } else {
+                native->out_bufs.push_back(OutBufWrite{slot, std::move(bytes)});
+            }
             reply(game, DataValue(DataObject{}));
         } else if (name == "vise_test:key") {
             const auto key = text_field(payload, "key");
