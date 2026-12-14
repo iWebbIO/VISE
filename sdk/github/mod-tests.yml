@@ -12,7 +12,8 @@ permissions:
 
 jobs:
   test:
-    runs-on: windows-latest
+    # ubuntu-latest is the fast default; windows-latest is also supported.
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -22,3 +23,5 @@ jobs:
       - uses: letilav0/VISE/.github/actions/mod-test@main
         with:
           path: . # the folder with the mod's .luau scripts
+          # junit: test-results/vise-junit.xml # optional JUnit XML report
+          # json: test-results/vise-report.json # optional JSON report

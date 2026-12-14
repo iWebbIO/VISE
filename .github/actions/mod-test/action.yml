@@ -2,7 +2,7 @@ name: VISE mod tests
 description: >
   Runs a Luau mod's tests (tests/*.test.luau) offline against a fake game with vise-mod-test,
   built from the VISE version this action is used from. Failures show as annotations on the
-  test lines. Runs on Windows runners.
+  test lines. Runs on Linux (ubuntu-latest) and Windows (windows-latest) runners.
 
 inputs:
   path:
@@ -21,24 +21,32 @@ inputs:
     description: Game seconds each test file may run before it counts as stuck (default 120).
     required: false
     default: ''
+  json:
+    description: Optional path (relative to workspace, or '-' for stdout) to write a JSON test report.
+    required: false
+    default: ''
+  junit:
+    description: Optional path (relative to workspace) to write a JUnit XML test report.
+    required: false
+    default: ''
 
 runs:
   using: composite
   steps:
     - name: Check the runner
-      if: runner.os != 'Windows'
+      if: runner.os != 'Windows' && runner.os != 'Linux'
       shell: bash
       run: |
-        echo "::error::The VISE mod test action needs a Windows runner (runs-on: windows-latest)."
+        echo "::error::The VISE mod test action supports Linux (ubuntu-latest) and Windows (windows-latest) runners."
         exit 1
 
-    - name: Find the VISE sources
-      id: vise
+    - name: Find the VISE sources (Windows)
+      id: vise_win
+      if: runner.os == 'Windows'
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
         $root = (Resolve-Path -LiteralPath (Join-Path $env:GITHUB_ACTION_PATH '../../..')).Path
-        # The build only changes with the C++ and CMake sources, so they make the cache key.
         $sha = [System.Security.Cryptography.SHA256]::Create()
         $files = Get-ChildItem -LiteralPath $root -Recurse -File -Include '*.c', '*.cpp', '*.h', '*.hpp', '*.cmake', '*.in', 'CMakeLists.txt' |
             Where-Object { $_.FullName.Substring($root.Length) -notmatch '^[\\/](\.git|build)[\\/]' } |
@@ -54,24 +62,54 @@ runs:
         "key=$key" >> $env:GITHUB_OUTPUT
         "bin=$(Join-Path $env:RUNNER_TEMP 'vise-mod-test-bin')" >> $env:GITHUB_OUTPUT
 
+    - name: Find the VISE sources (Linux)
+      id: vise_linux
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        root="$(cd "${GITHUB_ACTION_PATH}/../../.." && pwd -P)"
+        key="$(python3 - "$root" << 'PY'
+        import hashlib, os, sys
+        from pathlib import Path
+        root = Path(sys.argv[1])
+        exts = {'.c', '.cpp', '.h', '.hpp', '.cmake', '.in'}
+        files = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in ('.git', 'build'))
+            for fn in sorted(filenames):
+                p = Path(dirpath) / fn
+                if fn == 'CMakeLists.txt' or p.suffix in exts:
+                    files.append(p)
+        files.sort()
+        h = hashlib.sha256()
+        for p in files:
+            rel = '/' + p.relative_to(root).as_posix()
+            fh = hashlib.sha256(p.read_bytes()).hexdigest().upper()
+            h.update(f"{rel}:{fh}\n".encode('utf-8'))
+        print(h.hexdigest().upper()[:32])
+        PY
+        )"
+        echo "root=${root}" >> "$GITHUB_OUTPUT"
+        echo "key=${key}" >> "$GITHUB_OUTPUT"
+        echo "bin=${RUNNER_TEMP}/vise-mod-test-bin" >> "$GITHUB_OUTPUT"
+
     - name: Restore vise-mod-test
       id: cache
       uses: actions/cache@v4
       with:
-        path: ${{ steps.vise.outputs.bin }}
-        key: vise-mod-test-${{ runner.os }}-${{ steps.vise.outputs.key }}
+        path: ${{ runner.os == 'Windows' && steps.vise_win.outputs.bin || steps.vise_linux.outputs.bin }}
+        key: vise-mod-test-${{ runner.os }}-${{ runner.os == 'Windows' && steps.vise_win.outputs.key || steps.vise_linux.outputs.key }}
 
-    - name: Build vise-mod-test
-      if: steps.cache.outputs.cache-hit != 'true'
+    - name: Build vise-mod-test (Windows)
+      if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
       shell: pwsh
       env:
-        VISE_ROOT: ${{ steps.vise.outputs.root }}
-        VISE_BIN: ${{ steps.vise.outputs.bin }}
+        VISE_ROOT: ${{ steps.vise_win.outputs.root }}
+        VISE_BIN: ${{ steps.vise_win.outputs.bin }}
       run: |
         $ErrorActionPreference = 'Stop'
         $build = Join-Path $env:RUNNER_TEMP 'vise-mod-test-build'
-        # No -G: CMake takes the newest Visual Studio on the runner, so the action keeps working
-        # when the image moves to a newer one (a named generator fails if that version is missing).
         cmake -S $env:VISE_ROOT -B $build -A x64 -DVISE_BUILD_LUAU_PLUGIN=ON
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         cmake --build $build --config Release --target vise_mod_test --parallel
@@ -80,15 +118,33 @@ runs:
         Copy-Item -LiteralPath (Join-Path $build 'hosts/mod-test/Release/vise-mod-test.exe') -Destination $env:VISE_BIN
         Copy-Item -LiteralPath (Join-Path $build 'hosts/mod-test/Release/vise-luau.asi') -Destination $env:VISE_BIN
 
-    - name: Run the mod's tests
+    - name: Build vise-mod-test (Linux)
+      if: runner.os == 'Linux' && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        VISE_ROOT: ${{ steps.vise_linux.outputs.root }}
+        VISE_BIN: ${{ steps.vise_linux.outputs.bin }}
+      run: |
+        set -euo pipefail
+        build="${RUNNER_TEMP}/vise-mod-test-build"
+        cmake -S "$VISE_ROOT" -B "$build" -DCMAKE_BUILD_TYPE=Release -DVISE_BUILD_LUAU_PLUGIN=ON
+        cmake --build "$build" --target vise_mod_test --parallel "$(nproc)"
+        mkdir -p "$VISE_BIN"
+        cp -f "$build/hosts/mod-test/vise-mod-test" "$VISE_BIN/"
+        cp -f "$build/hosts/mod-test/libvise-luau.so" "$VISE_BIN/"
+
+    - name: Run the mod's tests (Windows)
+      if: runner.os == 'Windows'
       shell: pwsh
       env:
-        VISE_ROOT: ${{ steps.vise.outputs.root }}
-        VISE_BIN: ${{ steps.vise.outputs.bin }}
+        VISE_ROOT: ${{ steps.vise_win.outputs.root }}
+        VISE_BIN: ${{ steps.vise_win.outputs.bin }}
         MOD_PATH: ${{ inputs.path }}
         MOD_TESTS: ${{ inputs.tests }}
         MOD_FILTER: ${{ inputs.filter }}
         MOD_SECONDS: ${{ inputs.seconds }}
+        MOD_JSON: ${{ inputs.json }}
+        MOD_JUNIT: ${{ inputs.junit }}
       run: |
         $ErrorActionPreference = 'Stop'
         $arguments = @(
@@ -99,5 +155,38 @@ runs:
         if ($env:MOD_TESTS) { $arguments += @('--tests', (Join-Path $env:GITHUB_WORKSPACE $env:MOD_TESTS)) }
         if ($env:MOD_FILTER) { $arguments += @('--filter', $env:MOD_FILTER) }
         if ($env:MOD_SECONDS) { $arguments += @('--seconds', $env:MOD_SECONDS) }
+        if ($env:MOD_JSON) {
+            $jsonTarget = if ($env:MOD_JSON -eq '-') { '-' } else { Join-Path $env:GITHUB_WORKSPACE $env:MOD_JSON }
+            $arguments += @('--json', $jsonTarget)
+        }
+        if ($env:MOD_JUNIT) { $arguments += @('--junit', (Join-Path $env:GITHUB_WORKSPACE $env:MOD_JUNIT)) }
         & (Join-Path $env:VISE_BIN 'vise-mod-test.exe') @arguments
         exit $LASTEXITCODE
+
+    - name: Run the mod's tests (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        VISE_ROOT: ${{ steps.vise_linux.outputs.root }}
+        VISE_BIN: ${{ steps.vise_linux.outputs.bin }}
+        MOD_PATH: ${{ inputs.path }}
+        MOD_TESTS: ${{ inputs.tests }}
+        MOD_FILTER: ${{ inputs.filter }}
+        MOD_SECONDS: ${{ inputs.seconds }}
+        MOD_JSON: ${{ inputs.json }}
+        MOD_JUNIT: ${{ inputs.junit }}
+      run: |
+        set -euo pipefail
+        args=(
+          "${GITHUB_WORKSPACE}/${MOD_PATH}"
+          --lib "${VISE_ROOT}/scripts/lib"
+          --natives "${VISE_ROOT}/profiles/natives.1.0.2.1.json"
+        )
+        if [ -n "$MOD_TESTS" ]; then args+=(--tests "${GITHUB_WORKSPACE}/${MOD_TESTS}"); fi
+        if [ -n "$MOD_FILTER" ]; then args+=(--filter "$MOD_FILTER"); fi
+        if [ -n "$MOD_SECONDS" ]; then args+=(--seconds "$MOD_SECONDS"); fi
+        if [ -n "$MOD_JSON" ]; then
+          if [ "$MOD_JSON" = "-" ]; then args+=(--json -); else args+=(--json "${GITHUB_WORKSPACE}/${MOD_JSON}"); fi
+        fi
+        if [ -n "$MOD_JUNIT" ]; then args+=(--junit "${GITHUB_WORKSPACE}/${MOD_JUNIT}"); fi
+        "${VISE_BIN}/vise-mod-test" "${args[@]}"
