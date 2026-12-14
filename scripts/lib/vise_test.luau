@@ -291,6 +291,28 @@ function T.pad_axis(name: string, value: number)
     ask("vise_test:pad", { name = name, value = value })
 end
 
+-- Triggers a real Luau hot-reload of `script_name` (or all mod scripts when omitted),
+-- advancing game time so DirectoryWatch commits the reload (running vise.on_unload and
+-- preserving vise.hot state across the reload).
+function T.reload(script_name: string?): number
+    local answer = ask("vise_test:reload", { script = script_name or "" })
+    T.wait(600)
+    return answer.reloaded or 0
+end
+
+-- Seeds `.data/<script_stem>.json` in the temporary workspace with `data` (a table).
+-- Call before triggering a load/reload or before a script reads `vise.storage`.
+function T.storage_seed(script_stem: string, data: { [string]: any })
+    ask("vise_test:storage_seed", { stem = script_stem, data = data })
+end
+
+-- Reads `.data/<script_stem>.json` from the temporary workspace.
+-- Returns `(data_table, exists_boolean)`.
+function T.storage_read(script_stem: string): ({ [string]: any }, boolean)
+    local answer = ask("vise_test:storage_read", { stem = script_stem })
+    return (answer.data or {}) :: { [string]: any }, answer.exists == true
+end
+
 -- Lets `ms` milliseconds of game time pass (the mod's scripts keep ticking).
 function T.wait(ms: number)
     local left = math.max(0, ms)

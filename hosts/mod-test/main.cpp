@@ -477,7 +477,8 @@ constexpr std::pair<uint64_t, const char*> vise_builtin_natives[] = {
 constexpr const char* test_events[] = {"vise_test:fake",   "vise_test:unfake", "vise_test:reset",
                                        "vise_test:calls",  "vise_test:logged", "vise_test:result",
                                        "vise_test:done",   "vise_test:key",    "vise_test:pad",   "vise_test:fake_out_buf",
-                                       "vise_test:fake_seq", "vise_test:events", "vise_test:clear_events"};
+                                       "vise_test:fake_seq", "vise_test:events", "vise_test:clear_events",
+                                       "vise_test:reload",   "vise_test:storage_seed", "vise_test:storage_read"};
 
 struct Game {
     std::vector<std::unique_ptr<FakeNative>> natives;
@@ -491,6 +492,8 @@ struct Game {
     bool error_detail = false; // the last error line began a script failure
     std::string copy_name;     // the test's file name in the workspace...
     std::string shown_name;    // ...and as messages show it
+    fs::path workspace;
+    unsigned reload_generation = 0;
     const vise_host_api_v1* host = nullptr;
     vise_luau_set_test_key_fn set_test_key = nullptr; // null with an older plugin
     vise_luau_set_test_pad_fn set_test_pad = nullptr;
@@ -855,6 +858,119 @@ void on_test_event(void* user, vise_str_view_t name_view, vise_str_view_t payloa
             r.ok = ok != nullptr && ok->is_bool() && std::get<bool>(ok->value);
             r.message = text_field(payload, "message");
             game.results.push_back(std::move(r));
+        } else if (name == "vise_test:reload") {
+            const auto target = text_field(payload, "script");
+            auto bump_file = [&](const fs::path& file_path) -> bool {
+                std::string contents;
+                if (!read_text(file_path, contents))
+                    return false;
+                const std::string marker = "\n-- vise_test_reload_";
+                const auto pos = contents.rfind(marker);
+                if (pos != std::string::npos && contents.find('\n', pos + 1u) == contents.size() - 1u)
+                    contents.erase(pos);
+                contents += marker + std::to_string(++game.reload_generation) + "\n";
+                return write_text(file_path, contents);
+            };
+            std::size_t reloaded = 0;
+            if (!target.empty()) {
+                if (target.find('/') != std::string::npos || target.find('\\') != std::string::npos ||
+                    target.find("..") != std::string::npos) {
+                    reply_error(game, "reload script name must be a plain filename");
+                    return;
+                }
+                std::string filename = target;
+                if (!filename.ends_with(".luau"))
+                    filename += ".luau";
+                if (filename == game.copy_name) {
+                    reply_error(game, "cannot reload the active test file itself");
+                    return;
+                }
+                const fs::path file_path = game.workspace / from_utf8(filename);
+                std::error_code ec;
+                if (!fs::is_regular_file(file_path, ec)) {
+                    reply_error(game, "script '" + filename + "' not found in mod workspace");
+                    return;
+                }
+                if (!bump_file(file_path)) {
+                    reply_error(game, "could not rewrite '" + filename + "' for reload");
+                    return;
+                }
+                reloaded = 1;
+            } else {
+                std::error_code ec;
+                for (const auto& entry : fs::directory_iterator(game.workspace, ec)) {
+                    if (!entry.is_regular_file(ec))
+                        continue;
+                    const auto fname = utf8(entry.path().filename());
+                    if (!fname.ends_with(".luau") || fname == game.copy_name)
+                        continue;
+                    if (!bump_file(entry.path())) {
+                        reply_error(game, "could not rewrite '" + fname + "' for reload");
+                        return;
+                    }
+                    ++reloaded;
+                }
+                if (reloaded == 0u) {
+                    reply_error(game, "no mod scripts found to reload");
+                    return;
+                }
+            }
+            DataObject o;
+            o["reloaded"] = DataValue(static_cast<double>(reloaded));
+            reply(game, DataValue(std::move(o)));
+        } else if (name == "vise_test:storage_seed") {
+            const auto stem = text_field(payload, "stem");
+            const auto* data = field(payload, "data");
+            if (stem.empty() || data == nullptr || !data->is_object()) {
+                reply_error(game, "storage_seed needs a script stem and a table");
+                return;
+            }
+            const auto storage_path = vise::luau::resolve_storage_path(game.workspace, stem);
+            if (!storage_path) {
+                reply_error(game, "invalid storage stem '" + stem + "'");
+                return;
+            }
+            std::string json;
+            if (!vise::luau::serialize_json(*data, json, vise::luau::max_storage_bytes)) {
+                reply_error(game, "could not serialize storage_seed table");
+                return;
+            }
+            std::error_code ec;
+            fs::create_directories(storage_path->parent_path(), ec);
+            if (ec || !write_text(*storage_path, json)) {
+                reply_error(game, "could not write storage file for '" + stem + "'");
+                return;
+            }
+            reply(game, DataValue(DataObject{}));
+        } else if (name == "vise_test:storage_read") {
+            const auto stem = text_field(payload, "stem");
+            if (stem.empty()) {
+                reply_error(game, "storage_read needs a script stem");
+                return;
+            }
+            const auto storage_path = vise::luau::resolve_storage_path(game.workspace, stem);
+            if (!storage_path) {
+                reply_error(game, "invalid storage stem '" + stem + "'");
+                return;
+            }
+            DataObject o;
+            std::error_code ec;
+            if (!fs::is_regular_file(*storage_path, ec)) {
+                o["exists"] = DataValue(false);
+                o["data"] = DataValue(DataObject{});
+                reply(game, DataValue(std::move(o)));
+                return;
+            }
+            std::string text;
+            DataValue parsed;
+            if (!read_text(*storage_path, text) ||
+                !vise::luau::parse_json(text, parsed, vise::luau::max_storage_bytes) || !parsed.is_object()) {
+                reply_error(game, "could not read storage file for '" + stem + "'");
+                return;
+            }
+            o["exists"] = DataValue(true);
+            o["data"] = std::move(parsed);
+            reply(game, DataValue(std::move(o)));
         } else if (name == "vise_test:done") {
             game.done = true;
         }
@@ -1196,6 +1312,7 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
     game.verbose = o.verbose;
     game.copy_name = stem + ".luau";
     game.shown_name = shown;
+    game.workspace = workspace;
     vise::core::NativeRegistry registry;
     game.natives.reserve(map.size());
     const auto add_native = [&](uint64_t hash, std::string_view name) {
