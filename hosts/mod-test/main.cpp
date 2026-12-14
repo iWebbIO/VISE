@@ -446,6 +446,7 @@ struct Result {
     std::string name;
     bool ok = false;
     std::string message;
+    double duration_ms = 0.0;
 };
 
 // VISE's own natives (VISE::_...). In the game the core offers each once it finds the game
@@ -489,6 +490,8 @@ struct Game {
     std::deque<RecordedEvent> captured_events;
     bool done = false;
     bool verbose = false;
+    bool quiet = false;
+    std::chrono::steady_clock::time_point last_result_time = std::chrono::steady_clock::now();
     bool error_detail = false; // the last error line began a script failure
     std::string copy_name;     // the test's file name in the workspace...
     std::string shown_name;    // ...and as messages show it
@@ -598,15 +601,17 @@ void log_sink(void* user, vise_log_level_t level, vise_str_view_t message) noexc
                      at = shown.find(game.copy_name, at + game.shown_name.size()))
                     shown.replace(at, game.copy_name.size(), game.shown_name);
             }
-            std::fprintf(stdout, "  [error] %s\n", shown.c_str());
+            if (!game.quiet)
+                std::fprintf(stdout, "  [error] %s\n", shown.c_str());
         } else if (level == VISE_LOG_WARN) {
             game.error_detail = false;
-            std::fprintf(stdout, "  [warning] %s\n", text.c_str());
+            if (!game.quiet)
+                std::fprintf(stdout, "  [warning] %s\n", text.c_str());
         } else {
             game.error_detail = false;
             if (game.logs.size() < max_log_lines)
                 game.logs.push_back(text);
-            if (game.verbose)
+            if (game.verbose && !game.quiet)
                 std::fprintf(stdout, "  [log] %s\n", text.c_str());
         }
     } catch (...) {
@@ -857,6 +862,9 @@ void on_test_event(void* user, vise_str_view_t name_view, vise_str_view_t payloa
             const auto* ok = field(payload, "ok");
             r.ok = ok != nullptr && ok->is_bool() && std::get<bool>(ok->value);
             r.message = text_field(payload, "message");
+            const auto now = std::chrono::steady_clock::now();
+            r.duration_ms = std::chrono::duration<double, std::milli>(now - game.last_result_time).count();
+            game.last_result_time = now;
             game.results.push_back(std::move(r));
         } else if (name == "vise_test:reload") {
             const auto target = text_field(payload, "script");
@@ -1042,6 +1050,8 @@ struct Options {
     fs::path natives;
     fs::path plugin;
     std::string filter;
+    std::string json_out;
+    fs::path junit_out;
     double seconds = 120.0;
     double tick = 0.05;
     bool verbose = false;
@@ -1054,6 +1064,7 @@ struct Options {
         problem +
         "\nusage: vise-mod-test <mod scripts folder> [--tests <folder>] [--filter <text>]\n"
         "                     [--seconds <game seconds per file>] [--tick <seconds>] [--verbose] [--keep]\n"
+        "                     [--json <path|->] [--junit <path>]\n"
         "                     [--lib <VISE scripts/lib>] [--natives <natives.json>] [--plugin <vise-luau>]");
 }
 
@@ -1087,6 +1098,10 @@ Options parse_options(const std::vector<std::string>& args)
             o.plugin = from_utf8(value());
         else if (a == "--filter")
             o.filter = value();
+        else if (a == "--json")
+            o.json_out = value();
+        else if (a == "--junit")
+            o.junit_out = from_utf8(value());
         else if (a == "--seconds" || a == "--tick") {
             const auto text = value();
             char* end = nullptr;
@@ -1250,17 +1265,154 @@ void annotate(const std::string& file, const std::string& shown, const std::stri
 }
 
 struct FileOutcome {
+    std::string file;
     unsigned passed = 0;
     unsigned failed = 0;
+    double duration_ms = 0.0;
+    std::vector<Result> tests;
 };
+
+std::string json_escape(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size() + 8u);
+    for (const unsigned char c : text) {
+        switch (c) {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20u) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+std::string xml_escape(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size() + 8u);
+    for (const unsigned char c : text) {
+        if (c == '&')
+            out += "&amp;";
+        else if (c == '<')
+            out += "&lt;";
+        else if (c == '>')
+            out += "&gt;";
+        else if (c == '"')
+            out += "&quot;";
+        else if (c == '\'')
+            out += "&apos;";
+        else if (c == '\t' || c == '\n' || c == '\r' || c >= 0x20u)
+            out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+std::string format_json_report(const std::vector<FileOutcome>& outcomes, unsigned total_passed,
+                               unsigned total_failed, double total_duration_ms)
+{
+    std::string out;
+    char num[512];
+    out += "{\n  \"schema\": \"vise.mod_test_report.v1\",\n";
+    std::snprintf(num, sizeof(num), "  \"passed\": %u,\n  \"failed\": %u,\n  \"duration_ms\": %.3f,\n",
+                  total_passed, total_failed, total_duration_ms);
+    out += num;
+    out += "  \"files\": [\n";
+    for (std::size_t fi = 0; fi < outcomes.size(); ++fi) {
+        const auto& f = outcomes[fi];
+        out += "    {\n";
+        out += "      \"file\": \"" + json_escape(f.file) + "\",\n";
+        std::snprintf(num, sizeof(num),
+                      "      \"passed\": %u,\n      \"failed\": %u,\n      \"duration_ms\": %.3f,\n",
+                      f.passed, f.failed, f.duration_ms);
+        out += num;
+        out += "      \"tests\": [\n";
+        for (std::size_t ti = 0; ti < f.tests.size(); ++ti) {
+            const auto& t = f.tests[ti];
+            out += "        {\n";
+            out += "          \"name\": \"" + json_escape(t.name) + "\",\n";
+            out += std::string("          \"ok\": ") + (t.ok ? "true" : "false") + ",\n";
+            std::snprintf(num, sizeof(num), "          \"duration_ms\": %.3f", t.duration_ms);
+            out += num;
+            if (!t.ok && !t.message.empty()) {
+                out += ",\n          \"message\": \"" + json_escape(t.message) + "\"\n";
+            } else {
+                out += "\n";
+            }
+            out += (ti + 1u < f.tests.size()) ? "        },\n" : "        }\n";
+        }
+        out += "      ]\n";
+        out += (fi + 1u < outcomes.size()) ? "    },\n" : "    }\n";
+    }
+    out += "  ]\n}\n";
+    return out;
+}
+
+std::string format_junit_report(const std::vector<FileOutcome>& outcomes, unsigned total_passed,
+                                unsigned total_failed, double total_duration_ms)
+{
+    std::string out;
+    char num[512];
+    out += "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+    std::snprintf(num, sizeof(num),
+                  "<testsuites tests=\"%u\" failures=\"%u\" time=\"%.6f\">\n",
+                  total_passed + total_failed, total_failed, total_duration_ms / 1000.0);
+    out += num;
+    for (const auto& f : outcomes) {
+        out += "  <testsuite name=\"" + xml_escape(f.file) + "\" ";
+        std::snprintf(num, sizeof(num), "tests=\"%u\" failures=\"%u\" time=\"%.6f\">\n",
+                      f.passed + f.failed, f.failed, f.duration_ms / 1000.0);
+        out += num;
+        for (const auto& t : f.tests) {
+            out += "    <testcase classname=\"" + xml_escape(f.file) + "\" name=\"" + xml_escape(t.name) + "\" ";
+            std::snprintf(num, sizeof(num), "time=\"%.6f\"", t.duration_ms / 1000.0);
+            out += num;
+            if (t.ok) {
+                out += " />\n";
+            } else {
+                out += ">\n      <failure message=\"" + xml_escape(t.message) + "\">" +
+                       xml_escape(t.message) + "</failure>\n    </testcase>\n";
+            }
+        }
+        out += "  </testsuite>\n";
+    }
+    out += "</testsuites>\n";
+    return out;
+}
 
 FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEntry>& map,
                      const fs::path& test_file, const std::string& shown, const std::string& annotated)
 {
+    const auto file_start = std::chrono::steady_clock::now();
+    const bool quiet = (o.json_out == "-");
     FileOutcome outcome;
+    outcome.file = shown;
+    const auto finish_outcome = [&]() -> FileOutcome {
+        outcome.duration_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - file_start).count();
+        return outcome;
+    };
     const auto fail_file = [&](const std::string& why) {
         ++outcome.failed;
-        std::printf("FAIL %s: %s\n", shown.c_str(), why.c_str());
+        Result r;
+        r.name = shown;
+        r.ok = false;
+        r.message = why;
+        outcome.tests.push_back(std::move(r));
+        if (!quiet)
+            std::printf("FAIL %s: %s\n", shown.c_str(), why.c_str());
         annotate(annotated, shown, why);
     };
 
@@ -1310,6 +1462,8 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
 
     Game game;
     game.verbose = o.verbose;
+    game.quiet = quiet;
+    game.last_result_time = std::chrono::steady_clock::now();
     game.copy_name = stem + ".luau";
     game.shown_name = shown;
     game.workspace = workspace;
@@ -1382,15 +1536,19 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
     for (const auto& r : game.results) {
         if (!o.filter.empty() && r.name.find(o.filter) == std::string::npos)
             continue;
+        Result recorded = r;
         if (r.ok) {
             ++outcome.passed;
-            std::printf("PASS %s > %s\n", shown.c_str(), r.name.c_str());
+            if (!quiet)
+                std::printf("PASS %s > %s\n", shown.c_str(), r.name.c_str());
         } else {
             ++outcome.failed;
-            const auto message = rewrite(r.message, stem, shown);
-            std::printf("FAIL %s > %s\n     %s\n", shown.c_str(), r.name.c_str(), message.c_str());
-            annotate(annotated, shown, r.name + ": " + message);
+            recorded.message = rewrite(r.message, stem, shown);
+            if (!quiet)
+                std::printf("FAIL %s > %s\n     %s\n", shown.c_str(), r.name.c_str(), recorded.message.c_str());
+            annotate(annotated, shown, r.name + ": " + recorded.message);
         }
+        outcome.tests.push_back(std::move(recorded));
     }
     if (!game.done && !test_broken()) {
         fail_file(game.results.empty() && elapsed < o.seconds
@@ -1402,7 +1560,7 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
     }
     for (const auto& e : game.script_errors)
         fail_file(rewrite(e, stem, shown));
-    return outcome;
+    return finish_outcome();
 }
 
 int run(const std::vector<std::string>& args)
@@ -1429,17 +1587,45 @@ int run(const std::vector<std::string>& args)
     if (files.empty())
         throw std::invalid_argument("no tests found: put files named <name>.test.luau in '" + utf8(o.tests) + "'");
 
+    const auto run_start = std::chrono::steady_clock::now();
     unsigned passed = 0, failed = 0;
+    std::vector<FileOutcome> outcomes;
+    outcomes.reserve(files.size());
     for (const auto& file : files) {
         const auto rel = fs::relative(file, o.mod, ec);
         const auto shown = utf8(!ec && !rel.empty() && *rel.begin() != ".." ? rel : file);
         const auto from_cwd = fs::relative(file, fs::current_path(ec), ec);
         const auto annotated = utf8(!ec && !from_cwd.empty() && *from_cwd.begin() != ".." ? from_cwd : file);
-        const auto outcome = run_file(o, map.entries, file, shown, annotated);
+        auto outcome = run_file(o, map.entries, file, shown, annotated);
         passed += outcome.passed;
         failed += outcome.failed;
+        outcomes.push_back(std::move(outcome));
     }
-    std::printf("\n%u passed, %u failed (%zu file%s)\n", passed, failed, files.size(), files.size() == 1 ? "" : "s");
+    const double total_duration_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - run_start).count();
+    if (!o.json_out.empty()) {
+        const auto report = format_json_report(outcomes, passed, failed, total_duration_ms);
+        if (o.json_out == "-") {
+            std::fwrite(report.data(), 1, report.size(), stdout);
+        } else {
+            const fs::path p = from_utf8(o.json_out);
+            if (p.has_parent_path())
+                fs::create_directories(p.parent_path(), ec);
+            if (!write_text(p, report))
+                throw std::runtime_error("could not write JSON report to '" + o.json_out + "'");
+        }
+    }
+    if (!o.junit_out.empty()) {
+        const auto report = format_junit_report(outcomes, passed, failed, total_duration_ms);
+        if (o.junit_out.has_parent_path())
+            fs::create_directories(o.junit_out.parent_path(), ec);
+        if (!write_text(o.junit_out, report))
+            throw std::runtime_error("could not write JUnit report to '" + utf8(o.junit_out) + "'");
+    }
+    if (o.json_out != "-") {
+        std::printf("\n%u passed, %u failed (%zu file%s)\n", passed, failed, files.size(),
+                    files.size() == 1 ? "" : "s");
+    }
     return failed == 0 ? 0 : 1;
 }
 
