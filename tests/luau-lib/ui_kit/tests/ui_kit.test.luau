@@ -1,0 +1,25 @@
+--!strict
+local T = require("vise_test")
+local UI = require("ui_kit")
+
+T.test("ui_kit builds rows, menu, and manages focus stack", function()
+    UI.close_all()
+    T.equal(UI.busy(), false)
+
+    local t = UI.toggle("Godmode", true)
+    local s = UI.slider("Speed", { min = 0, max = 100, value = 50 })
+    local c = UI.choice("Weather", { "Clear", "Rain" }, 1)
+    local h = UI.header("Section")
+    local i = UI.info("Version", "0.7.0")
+    T.equal(type(t), "table")
+    T.equal(type(s), "table")
+    T.equal(type(c), "table")
+    T.equal(type(h), "table")
+    T.equal(type(i), "table")
+
+    local m = UI.menu("Main", { t, s, c, h, i })
+    UI.focus(m)
+    T.equal(UI.busy(), true)
+    UI.unfocus(m)
+    T.equal(UI.busy(), false)
+end)

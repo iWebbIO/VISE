@@ -1,0 +1,16 @@
+--!strict
+local T = require("vise_test")
+local Input = require("ui_kit_input")
+
+T.test("ui_kit_input test overrides trigger pressed, held, and consume", function()
+    Input.set_device("keyboard")
+    T.equal(Input.device(), "keyboard")
+    Input.set_test({ accept = true })
+    Input.poll(0.016)
+    T.equal(Input.held("accept"), true)
+    T.equal(Input.pressed("accept"), true)
+    Input.consume("accept")
+    T.equal(Input.pressed("accept"), false)
+    Input.set_test(nil)
+    Input.settle()
+end)
