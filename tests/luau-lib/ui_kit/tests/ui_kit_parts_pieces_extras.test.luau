@@ -1,0 +1,23 @@
+--!strict
+local T = require("vise_test")
+local UI = require("ui_kit")
+local Draw = require("ui_kit_draw")
+local Parts = require("ui_kit_parts")
+local Pieces = require("ui_kit_pieces")
+local Extras = require("ui_kit_extras")
+
+T.test("ui_kit_parts, pieces, and extras render primitives and install helpers", function()
+    Draw.set_screen(1280, 720)
+    Draw.begin_frame(0.016)
+    Parts.check_look()
+    Parts.heading("TITLE", 40, 40)
+    Parts.counter(1, 5, 200, 40)
+    Parts.scrollbar(300, 100, 200, 1, 5, 10)
+    Parts.detail("Info", "Details", 40, 100, 240)
+    Draw.end_frame()
+
+    Pieces.install(UI)
+    Extras.install(UI)
+    T.equal(type(UI.pause), "function")
+    T.equal(type(UI.alert), "function")
+end)
