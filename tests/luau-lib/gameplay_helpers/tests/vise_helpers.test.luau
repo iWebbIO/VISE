@@ -1,0 +1,53 @@
+--!strict
+local T = require("vise_test")
+local H = require("vise_helpers")
+
+T.test("vise_helpers pure helpers clamp, safe_dt, make_key_edge, model_hash64", function()
+    T.equal(H.clamp(20, 1, 10), 10)
+    T.near(H.safe_dt(0.5, 0.1), 0.1)
+    T.near(H.safe_dt(-1, 0.1), 1 / 60, 1e-4)
+
+    local edge = H.make_key_edge()
+    T.equal(edge(0x74), false)
+    T.hold("F5")
+    T.equal(edge(0x74), true)
+    T.equal(edge(0x74), false)
+    T.release("F5")
+    T.equal(edge(0x74), false)
+
+    local h1 = H.model_hash64("adder")
+    local h2 = H.model_hash64("ADDER")
+    T.expect(h1):to_be_truthy()
+    T.equal(h1, h2)
+end)
+
+T.test("vise_helpers entity, vehicle, clock, and weather native wrappers", function()
+    local ped_h = T.handle(101)
+    local veh_h = T.handle(202)
+    T.fake("PLAYER::PLAYER_PED_ID", "h", 101)
+    T.fake("ENTITY::DOES_ENTITY_EXIST", "b", true)
+    T.fake("PED::IS_PED_IN_ANY_VEHICLE", "b", true)
+    T.fake("PED::GET_VEHICLE_PED_IS_USING", "h", 202)
+    T.fake("ENTITY::GET_ENTITY_COORDS", "v3", 10.0, 20.0, 30.0)
+    T.fake("ENTITY::GET_ENTITY_HEADING", "f32", 90.0)
+
+    local ped = H.player_ped()
+    T.expect(ped):to_be_truthy()
+    T.equal(H.entity_exists(ped), true)
+    T.equal(H.current_vehicle(ped), veh_h)
+
+    local ok_c, cx, cy, cz = H.entity_coords(ped, true)
+    T.equal(ok_c, true)
+    T.near(cx, 10.0)
+    T.near(cy, 20.0)
+    T.near(cz, 30.0)
+    local ok_hdg, hdg = H.entity_heading(ped)
+    T.equal(ok_hdg, true)
+    T.near(hdg, 90.0)
+
+    H.set_clock(14, 30, 0, true)
+    T.assert_called("CLOCK::SET_CLOCK_TIME", 1)
+
+    H.set_weather("CLEAR", 5.0)
+    T.assert_called("MISC::SET_WEATHER_TYPE", 1)
+end)
