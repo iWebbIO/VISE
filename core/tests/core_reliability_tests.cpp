@@ -891,7 +891,7 @@ void VISE_CALL perf_test_tick_b(void* user, double) noexcept
     ++st->calls;
     volatile uint32_t acc = 0;
     for (uint32_t i = 0; i < 4000u; ++i)
-        acc += i;
+        acc = acc + i;
     (void)acc;
 }
 
