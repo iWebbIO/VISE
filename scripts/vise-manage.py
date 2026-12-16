@@ -6691,6 +6691,10 @@ def cmd_test(args: argparse.Namespace) -> int:
         cmd.append("--verbose")
     if args.keep:
         cmd.append("--keep")
+    if getattr(args, "bail", False):
+        cmd.append("--bail")
+    if getattr(args, "list_tests", False):
+        cmd.append("--list")
     if getattr(args, "json_out", None):
         json_arg = "-" if args.json_out == "-" else str(Path(args.json_out).resolve())
         cmd.extend(["--json", json_arg])
@@ -7802,6 +7806,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_test.add_argument("--verbose", action="store_true", help="Also print the scripts' vise.log lines.")
     p_test.add_argument("--keep", action="store_true", help="Keep each test's temporary copy of the mod.")
+    p_test.add_argument("--bail", action="store_true", help="Stop after the first failing test file.")
+    p_test.add_argument("--list", dest="list_tests", action="store_true", help="List discovered test files without running them.")
     p_test.add_argument("--json", dest="json_out", default=None, help="Write JSON test report to <path> (or '-' for stdout).")
     p_test.add_argument("--junit", dest="junit_out", default=None, help="Write JUnit XML test report to <path>.")
     p_test.add_argument("--watch", action="store_true", help="Re-run tests automatically when .luau files change.")

@@ -1211,6 +1211,51 @@ class ViseManageTests(unittest.TestCase):
         self.assertEqual(data_lim["returned"], 3)
         self.assertGreater(data_lim["total_matches"], 3)
 
+    def test_cmd_test_forwards_bail_and_list_flags(self) -> None:
+        import argparse
+        import importlib.util
+        import tempfile
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("vise_manage_mod_test_flags", str(CLI_PATH))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["vise_manage_mod_test_flags"] = mod
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "my-mod"
+            mod_dir.mkdir()
+            fake_runner = Path(tmp) / "vise-mod-test"
+            fake_runner.write_text("", encoding="utf-8")
+            captured: list[list[str]] = []
+
+            def fake_run(cmd, check=False):
+                captured.append(list(cmd))
+                return argparse.Namespace(returncode=0)
+
+            args = argparse.Namespace(
+                repo=str(CLI_PATH.parent.parent),
+                runner=str(fake_runner),
+                path=str(mod_dir),
+                tests=None,
+                filter=None,
+                seconds=None,
+                verbose=False,
+                keep=False,
+                bail=True,
+                list_tests=True,
+                json_out=None,
+                junit_out=None,
+                watch=False,
+            )
+            with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                rc = mod.cmd_test(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(captured), 1)
+            self.assertIn("--bail", captured[0])
+            self.assertIn("--list", captured[0])
+
     def test_test_finds_runner_and_forwards_options(self) -> None:
         import importlib.util
 
