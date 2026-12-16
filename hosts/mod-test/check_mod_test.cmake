@@ -133,12 +133,12 @@ expect(kit2 "PASS tests/kit2.test.luau > captures str and buf arguments and appl
 expect(kit2 "PASS tests/kit2.test.luau > fake_seq returns scripted values per call and clamps to last")
 expect(kit2 "PASS tests/kit2.test.luau > reload triggers on_unload and preserves vise.hot state")
 expect(kit2 "PASS tests/kit2.test.luau > storage_seed and storage_read inspect persistent storage")
-expect(kit2 "4 passed, 0 failed (1 file)")
+expect(kit2 "5 passed, 0 failed (1 file)")
 
 # Verify --json - (stdout pure JSON) and --json <file> + --junit <file> reporting.
 run_sample(kit2 0 --json -)
 expect(kit2 "\"schema\": \"vise.mod_test_report.v1\"")
-expect(kit2 "\"passed\": 4")
+expect(kit2 "\"passed\": 5")
 expect(kit2 "\"failed\": 0")
 expect_not(kit2 "PASS tests/kit2.test.luau")
 
@@ -167,6 +167,13 @@ if(DEFINED WORK)
     endif()
     file(REMOVE_RECURSE "${report_dir}")
 endif()
+
+# Check --list and case-insensitive --filter
+run_sample(kit2 0 --list)
+expect(kit2 "tests/kit2.test.luau")
+
+run_sample(kit2 0 --filter "MATCHERS AND NATIVE CALL")
+expect(kit2 "1 passed, 0 failed (1 file)")
 
 if(DEFINED SCAFFOLD AND DEFINED WORK)
     file(REMOVE_RECURSE "${WORK}")

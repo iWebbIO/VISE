@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1309,6 +1310,8 @@ struct Options {
     double tick = 0.05;
     bool verbose = false;
     bool keep = false;
+    bool bail = false;
+    bool list_only = false;
 };
 
 [[noreturn]] void usage(const std::string& problem)
@@ -1316,7 +1319,7 @@ struct Options {
     throw std::invalid_argument(
         problem +
         "\nusage: vise-mod-test <mod scripts folder> [--tests <folder>] [--filter <text>]\n"
-        "                     [--seconds <game seconds per file>] [--tick <seconds>] [--verbose] [--keep]\n"
+        "                     [--seconds <game seconds per file>] [--tick <seconds>] [--verbose] [--keep] [--bail] [--list]\n"
         "                     [--json <path|->] [--junit <path>]\n"
         "                     [--lib <VISE scripts/lib>] [--natives <natives.json>] [--plugin <vise-luau>]");
 }
@@ -1370,6 +1373,10 @@ Options parse_options(const std::vector<std::string>& args)
             o.verbose = true;
         else if (a == "--keep")
             o.keep = true;
+        else if (a == "--bail")
+            o.bail = true;
+        else if (a == "--list")
+            o.list_only = true;
         else if (a.starts_with("--"))
             usage("unknown option " + a);
         else if (o.mod.empty())
@@ -1804,8 +1811,18 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
     luau.stop();
     active_game = nullptr;
 
+    const auto contains_ci = [](std::string_view haystack, std::string_view needle) {
+        if (needle.empty())
+            return true;
+        auto it = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+                              [](char a, char b) {
+                                  return std::tolower(static_cast<unsigned char>(a)) ==
+                                         std::tolower(static_cast<unsigned char>(b));
+                              });
+        return it != haystack.end();
+    };
     for (const auto& r : game.results) {
-        if (!o.filter.empty() && r.name.find(o.filter) == std::string::npos)
+        if (!o.filter.empty() && !contains_ci(r.name, o.filter))
             continue;
         Result recorded = r;
         if (r.ok) {
@@ -1858,6 +1875,15 @@ int run(const std::vector<std::string>& args)
     if (files.empty())
         throw std::invalid_argument("no tests found: put files named <name>.test.luau in '" + utf8(o.tests) + "'");
 
+    if (o.list_only) {
+        for (const auto& file : files) {
+            const auto rel = fs::relative(file, o.mod, ec);
+            const auto shown = utf8(!ec && !rel.empty() && *rel.begin() != ".." ? rel : file);
+            std::printf("%s\n", shown.c_str());
+        }
+        return 0;
+    }
+
     const auto run_start = std::chrono::steady_clock::now();
     unsigned passed = 0, failed = 0;
     std::vector<FileOutcome> outcomes;
@@ -1870,7 +1896,10 @@ int run(const std::vector<std::string>& args)
         auto outcome = run_file(o, map.entries, file, shown, annotated);
         passed += outcome.passed;
         failed += outcome.failed;
+        const bool should_bail = o.bail && outcome.failed > 0;
         outcomes.push_back(std::move(outcome));
+        if (should_bail)
+            break;
     }
     const double total_duration_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - run_start).count();

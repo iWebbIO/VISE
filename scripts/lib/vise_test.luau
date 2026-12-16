@@ -349,6 +349,109 @@ function T.fail(message: string)
     error(message, 2)
 end
 
+-- Returns how many times `native_name` was called so far in this test.
+function T.call_count(native_name: string): number
+    return #T.calls(native_name)
+end
+
+-- Asserts `native_name` was called (at least once, or `expected_count` times if given).
+function T.assert_called(native_name: string, expected_count: number?, message: string?)
+    local count = T.call_count(native_name)
+    if expected_count ~= nil then
+        if count ~= expected_count then
+            error(string.format("%sexpected %s to be called %d time(s), got %d",
+                if message then message .. ": " else "", native_name, expected_count, count), 2)
+        end
+    elseif count == 0 then
+        error(string.format("%sexpected %s to be called at least once, got 0",
+            if message then message .. ": " else "", native_name), 2)
+    end
+end
+
+-- Asserts `native_name` was never called in this test.
+function T.assert_not_called(native_name: string, message: string?)
+    local count = T.call_count(native_name)
+    if count ~= 0 then
+        error(string.format("%sexpected %s not to be called, got %d call(s)",
+            if message then message .. ": " else "", native_name, count), 2)
+    end
+end
+
+-- Fluent expectation builder: `T.expect(value):to_equal(...)`, `:to_contain(...)`,
+-- `:to_match(...)`, `:to_be_truthy()`, `:to_be_falsy()`, `:to_be_near(...)`, `:to_throw(...)`.
+function T.expect(actual: any): any
+    local matcher = {}
+    function matcher:to_equal(expected: any, message: string?)
+        if not same(actual, expected, {}) then
+            error(string.format("%sexpected %s, got %s", if message then message .. ": " else "",
+                describe(expected), describe(actual)), 2)
+        end
+        return self
+    end
+    function matcher:to_contain(item: any, message: string?)
+        local prefix = if message then message .. ": " else ""
+        if type(actual) == "string" then
+            if type(item) ~= "string" or string.find(actual, item, 1, true) == nil then
+                error(string.format("%sexpected %s to contain %s", prefix, describe(actual), describe(item)), 2)
+            end
+            return self
+        elseif type(actual) == "table" then
+            for _, v in actual do
+                if same(v, item, {}) then
+                    return self
+                end
+            end
+            error(string.format("%sexpected table %s to contain %s", prefix, describe(actual), describe(item)), 2)
+        end
+        error(string.format("%sto_contain requires a string or table, got %s", prefix, type(actual)), 2)
+    end
+    function matcher:to_match(pattern: string, message: string?)
+        local prefix = if message then message .. ": " else ""
+        if type(actual) ~= "string" or string.match(actual, pattern) == nil then
+            error(string.format("%sexpected %s to match %s", prefix, describe(actual), describe(pattern)), 2)
+        end
+        return self
+    end
+    function matcher:to_be_truthy(message: string?)
+        if not actual then
+            error(message or ("expected a truthy value, got " .. describe(actual)), 2)
+        end
+        return self
+    end
+    function matcher:to_be_falsy(message: string?)
+        if actual then
+            error(message or ("expected a falsy value, got " .. describe(actual)), 2)
+        end
+        return self
+    end
+    function matcher:to_be_near(expected: number, tolerance: number?, message: string?)
+        local tol = tolerance or 1e-3
+        if type(actual) ~= "number" or not (math.abs(actual - expected) <= tol) then
+            error(string.format("%sexpected %s (within %g), got %s", if message then message .. ": " else "",
+                describe(expected), tol, describe(actual)), 2)
+        end
+        return self
+    end
+    function matcher:to_throw(pattern: string?, message: string?)
+        local prefix = if message then message .. ": " else ""
+        if type(actual) ~= "function" then
+            error(prefix .. "to_throw requires a function", 2)
+        end
+        local ok, err = pcall(actual)
+        if ok then
+            error(prefix .. "expected function to throw, but it succeeded", 2)
+        end
+        if pattern ~= nil then
+            local err_text = if type(err) == "string" then err else describe(err)
+            if string.find(err_text, pattern, 1, true) == nil then
+                error(string.format("%sexpected error matching %s, got %s", prefix, describe(pattern), describe(err_text)), 2)
+            end
+        end
+        return self
+    end
+    return matcher
+end
+
 local names: { [string]: boolean } = {} -- test names taken so far
 
 -- Adds a test. Tests run in the order they were added, starting on the first tick.
