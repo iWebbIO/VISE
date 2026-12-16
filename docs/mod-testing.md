@@ -57,6 +57,7 @@ end)
 | `T.fake_seq(native, types, results)` | Returns successive scripted values on each call to `native`, clamping to the last entry once exhausted. Useful for multi-tick polling loops such as `STREAMING::HAS_MODEL_LOADED` (`{ false, false, true }`). Each entry is a single value (for single-value `types`) or a table of values (for multi-value `types` or `v3`). |
 | `T.fake_out_buf(native, arg_index, kind, ...)` | Writes bytes into a caller-provided `buf` argument (`arg_index` is 0-based) whenever `native` is invoked. `kind` is one of `f32`, `i32`, `u32`, `i64`, `u64`, `b`, `h`, `v3`, or `bytes` (raw byte string). |
 | `T.unfake(native)` / `T.reset()` | Back to zeros for one native (clearing its return fake, sequence, and out-buffer writes) / forget every fake, out-buffer write, recorded call, event, and held input. |
+| `T.call_count(native)` / `T.assert_called(native, count?)` / `T.assert_not_called(native)` | Counts or asserts how many times `native` was called since the last reset. |
 | `T.calls(native, signature?)` | The mod's calls to a native since the last reset (the last 64), each a list of its arguments read with the signature's argument types: numbers, booleans, a handle as its number, `v3` as `{ x, y, z }`, `str` (bounded UTF-8 string snapshotted at call time), and `buf` / `buf:N` (bounded raw byte string snapshotted at call time). |
 | `T.events(name?)` / `T.clear_events()` | Lists events emitted on `vise.events` since the last clear (`{ { name = ..., payload = ... }, ... }`), optionally filtered by exact `name`. Internal `vise_test:*` events are excluded. |
 | `T.reload(script_name?)` | Triggers a real Luau hot-reload cycle for one script (by filename/stem) or all mod scripts in the test workspace, allowing tests to verify `vise.hot` state preservation and `vise.on_unload` cleanup. |
@@ -65,6 +66,7 @@ end)
 | `T.wait(ms)` | Lets game time pass. |
 | `T.press(key)`, `T.hold(key)`, `T.release(key)` | Keyboard keys, by the names `vise.input` takes (`"F9"`, `"E"`, `"SHIFT"`). `T.press` holds a key for one tick, so the mod's `vise.input.just_pressed` is true once; `T.hold` keeps it down until `T.release`. Only keys the tests press are down (the real keyboard is not read), and `T.reset()` lets them all go. An unknown name is an error. |
 | `T.pad_press(name)`, `T.pad_hold(name)`, `T.pad_release(name)`, `T.pad_axis(name, value)` | A controller, by the names `vise.input` takes: buttons (`"A"`, `"CROSS"`, `"DPAD_UP"`, `"R2"`) and axes (`"LX"`, `"LY"`, `"RX"`, `"RY"` from -1 to 1, `"LT"`, `"RT"` from 0 to 1). `T.pad_press` holds a button for one tick (`vise.input.pad_just_pressed` is true once); an axis stays where it is set. The pad is unplugged (`pad_connected()` is false) until a test uses it, it reports type `generic`, and `T.reset()` unplugs it again. Real controllers are not read. An unknown name or an out-of-range value is an error. |
+| `T.expect(v)` | Chainable matcher builder: `:to_equal(expected)`, `:to_contain(item_or_substr)`, `:to_match(pattern)`, `:to_be_truthy()`, `:to_be_falsy()`, `:to_be_near(expected, tol?)`, `:to_throw(pattern?)`. |
 | `T.equal(a, b)`, `T.near(a, b, tolerance?)`, `T.truthy(v)`, `T.fail(message)` | Checks. A failed check stops that test and names the line. `T.equal` compares tables by what they hold (nested tables and cycles included) and shows them in the failure; `T.near` fails on NaN. |
 | `T.handle(n)` | A handle as natives return it, to compare with one a script stored. |
 
@@ -83,7 +85,9 @@ What to know:
 | Option | Use |
 | :--- | :--- |
 | `--tests <folder>` | Where the `*.test.luau` files are (default `<mod>/tests`). |
-| `--filter <text>` | Only report tests whose name contains the text. |
+| `--filter <text>` | Only report tests whose name contains the text (case-insensitive). |
+| `--bail` | Stop after the first failing test file. |
+| `--list` | List discovered `<name>.test.luau` files without executing them. |
 | `--seconds <n>` | Game seconds a file may run, 0.001 to 3600 (default 120). |
 | `--verbose` | Also print the scripts' `vise.log` lines. |
 | `--keep` | Keep each file's temporary copy of the mod, to look at what it wrote. |
