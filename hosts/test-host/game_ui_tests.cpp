@@ -4653,8 +4653,8 @@ bool test_pause_accept_with_screen_table()
         CHECK(read_u32_test(plugin_widget.data(), 0x148u) == 0u &&
               read_u32_test(extra_widgets[1u - i].data(), 0x148u) == 0u);
         const int before = g_ps.pause_route_calls;
-        CHECK(game_ui_pause_route(router.data(), &accept) == 1);
-        CHECK(selected_id == extra_ids[i] && g_ps.pause_route_calls == before);
+        CHECK(game_ui_pause_route(router.data(), &accept) == 7);
+        CHECK(selected_id == extra_ids[i] && g_ps.pause_route_calls == before + 1);
         game_ui_pause_send(plugin_widget.data(), &focus); // late loss for another row follows
         uint64_t lost = message(0x6317340u);
         game_ui_pause_send(extra_widgets[i].data(), &lost);

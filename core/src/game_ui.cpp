@@ -18385,11 +18385,16 @@ extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
             }
             if (active) {
                 if (plugin_owned) {
-                    if (on_select) {
+                    if (!on_select)
+                        return 1; // No callback or page already open; consume Accept.
+                    int32_t handled = 0;
+                    {
                         const PauseCallbackInflightGuard inflight(runtime->pause_cb_inflight);
-                        (void)on_select(select_user, row_id);
+                        handled = on_select(select_user, row_id);
                     }
-                    return 1; // Never run the cloned stock Settings binding.
+                    if (handled != 0)
+                        return 1;
+                    // Return 0 passes through to original(router, event) per sdk/include/vise.h.
                 } else {
                     if (!page_open)
                         pause_open_page(*runtime, focused);

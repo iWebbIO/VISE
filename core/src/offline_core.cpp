@@ -1030,9 +1030,11 @@ vise_status_t Core::update_pause_page_state(Plugin& owner, vise_handle_t handle,
 }
 
 bool Core::invoke_pause_select(Plugin* owner, vise_handle_t handle, vise_pause_select_fn callback,
-                               void* user) noexcept
+                               void* user, bool* out_faulted) noexcept
 {
     bool handled = false;
+    if (out_faulted)
+        *out_faulted = false;
     {
         const AsyncFrameGuard frame(owner);
         PauseSelectInvokeContext invoke_ctx{callback, user, handle, 0, false};
@@ -1056,6 +1058,8 @@ bool Core::invoke_pause_select(Plugin* owner, vise_handle_t handle, vise_pause_s
             }
             remove_backend_rows(removed, removed_count);
             record_async_fault(owner, "plugin pause select faulted: ", report);
+            if (out_faulted)
+                *out_faulted = true;
         } else {
             handled = invoke_ctx.handled != 0;
         }
@@ -1130,16 +1134,18 @@ bool Core::dispatch_pause_select_row(uint32_t backend_row_id) noexcept
         std::scoped_lock lock(pause_mutex_);
         const auto* slot = find_pause_by_row_locked(backend_row_id);
         if (!slot || !slot->owner || !slot->on_select)
-            return false;
+            return true;
         if (slot->owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
-            return false;
+            return true;
         owner = slot->owner;
         handle = pause_handle_for_slot(*slot);
         callback = slot->on_select;
         user = slot->user;
         begin_async_callback(*owner);
     }
-    return invoke_pause_select(owner, handle, callback, user);
+    bool faulted = false;
+    const bool handled = invoke_pause_select(owner, handle, callback, user, &faulted);
+    return faulted || handled;
 }
 
 bool Core::dispatch_pause_command(const vise_pause_command_v1& command) noexcept

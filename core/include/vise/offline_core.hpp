@@ -410,7 +410,7 @@ private:
     vise_status_t update_pause_page_state(Plugin& owner, vise_handle_t handle, bool active,
                                           bool restore_focus) noexcept;
     bool invoke_pause_select(Plugin* owner, vise_handle_t handle, vise_pause_select_fn callback,
-                             void* user) noexcept;
+                             void* user, bool* out_faulted = nullptr) noexcept;
     bool invoke_pause_command(Plugin* owner, vise_handle_t handle, vise_pause_command_fn callback,
                               void* user, const vise_pause_command_v1& command) noexcept;
     vise_status_t emit_event_impl(Plugin* sender, vise_str_view_t name,
