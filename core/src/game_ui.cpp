@@ -6787,19 +6787,33 @@ void phone_event_checked(void* user)
         // Consume both the first pager Accept and any repeat of it.
         const uint32_t ignored_type = 0u;
         std::memcpy(call.event, &ignored_type, sizeof(ignored_type));
-        if (advance_page &&
-            phone_sync_live_page(runtime, home, next_page, 0u, call.holds_ui_lock)) {
-            std::lock_guard<std::mutex> guard(runtime.phone_mutex);
-            runtime.phone_accept = {call.event, phone_pager_app_id};
+        if (advance_page) {
+            // Latch phone_accept before phone_sync_live_page so a re-entrant
+            // focus event for the pager tile cannot re-arm the same Accept.
+            {
+                std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+                runtime.phone_accept = {call.event, phone_pager_app_id, event[1]};
+            }
+            if (!phone_sync_live_page(runtime, home, next_page, 0u, call.holds_ui_lock))
+                phone_accept_reset(runtime);
         }
         return;
     }
 
     // A consumed record (type already cleared) is not a new gesture boundary.
-    // Focus, Back, and any other live event are.
+    // A redundant focus event on the same pager tile emitted during a page swap
+    // is not a new gesture boundary either; otherwise remaining queued Accept
+    // records for that click advance the page more than once (#377).
     if (type == 0u)
         return;
-    phone_accept_reset(runtime);
+    bool keep_pager_accept = false;
+    if (type == phone_event_focus && parameter == phone_pager_app_id) {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        keep_pager_accept = runtime.phone_accept.app_id == phone_pager_app_id &&
+                            event[1] == runtime.phone_focus.slot;
+    }
+    if (!keep_pager_accept)
+        phone_accept_reset(runtime);
 
     if (type != phone_event_focus_lost && type != phone_event_focus)
         return;

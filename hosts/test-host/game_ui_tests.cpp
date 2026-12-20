@@ -5729,7 +5729,18 @@ bool test_phone_app_multipage()
     // Focus pager, click through Page 1 -> 2 -> 3 -> 4 -> 1 with ZERO VM allocations!
     CHECK(focus_tile(12u, phone_pager_app_id));
     CHECK(lookup_text(*reinterpret_cast<uint32_t*>(fields + 0x44u)) == "Next Page (2/4)");
-    CHECK(launch_focused()); // -> Page 2
+    {
+        // Regression (#377): a redundant focus event on the pager tile emitted
+        // during a page swap must not clear phone_accept and let a replayed
+        // Accept record advance the page multiple times from a single click.
+        uint32_t ev[6] = {0xB841988Cu, 0u, 0xE15DE0A1u};
+        CHECK(game_ui_phone_event_peek(channel, ev) == 1u && ev[0] == 0u);
+        CHECK(focus_tile(12u, phone_pager_app_id));
+        ev[0] = 0xB841988Cu;
+        CHECK(game_ui_phone_event_peek(channel, ev) == 1u && ev[0] == 0u);
+        CHECK(lookup_text(*reinterpret_cast<uint32_t*>(fields + 0x44u)) == "Next Page (3/4)");
+        drain_empty_peek();
+    }
     CHECK(g_fake.phone_pool_used == pool_after_fill);
     CHECK(grid_count() == 16u);
     CHECK(tile_id(12u) == phone_pager_app_id);
