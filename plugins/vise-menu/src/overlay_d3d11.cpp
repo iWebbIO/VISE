@@ -2065,6 +2065,7 @@ void OverlayD3D11::thread_main() {
 
         if (!target_ready) {
             ui_->apply_open_request(false);
+            (void)ui_->apply_dev_actions(false);
             if (ui_->is_open()) {
                 ui_->set_open(false);
                 if (hud_provider_) {
@@ -2123,6 +2124,7 @@ void OverlayD3D11::thread_main() {
         (void)run_guarded_phase("frame.input", [&]() {
             input.tick(ui_, xinput, current_now_ms);
             ui_->apply_open_request(target_ready);
+            (void)ui_->apply_dev_actions(game_foreground);
         });
         const bool menu_open_now = ui_->is_open();
         host_key_guard.update(menu_open_now, menu_open_now && ui_->is_filter_active());

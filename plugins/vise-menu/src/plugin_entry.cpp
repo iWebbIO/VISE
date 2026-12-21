@@ -426,4 +426,27 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_menu_dev_state(
     }
 }
 
+VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_menu_dev_action(
+    const char* kind,
+    const char* key) {
+    if (kind == nullptr || kind[0] == '\0') {
+        return VISE_ERR_INVALID_ARG;
+    }
+    if (!g_runtime) {
+        return VISE_ERR_UNAVAILABLE;
+    }
+    try {
+        const auto res = g_runtime->ui.enqueue_dev_action(
+            std::string_view(kind),
+            key ? std::string_view(key) : std::string_view{});
+        if (res == vise::menu::DevActionEnqueueResult::Accepted)
+            return VISE_OK;
+        if (res == vise::menu::DevActionEnqueueResult::DroppedFull)
+            return VISE_ERR_OUT_OF_MEMORY;
+        return VISE_ERR_INVALID_ARG;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
+}
+
 } // extern "C"

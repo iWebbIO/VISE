@@ -1738,6 +1738,11 @@ DevBridge::HttpResponse DevBridge::route_request(const HttpRequest& req)
             return HttpResponse::json(405, make_error_json("method not allowed"));
         return handle_menu();
     }
+    if (req.path == "/v1/menu/action") {
+        if (req.method != "POST")
+            return HttpResponse::json(405, make_error_json("method not allowed"));
+        return handle_menu_action(req.body);
+    }
     if (req.path == "/v1/social") {
         if (req.method != "GET")
             return HttpResponse::json(405, make_error_json("method not allowed"));
@@ -2020,6 +2025,63 @@ DevBridge::HttpResponse DevBridge::handle_menu() const
         status,
         payload);
     return HttpResponse::json(status, payload);
+}
+
+DevBridge::HttpResponse DevBridge::handle_menu_action(std::string_view body) const
+{
+    const vise_menu_dev_action_fn fn =
+        callbacks_.get_menu_action ? callbacks_.get_menu_action() : nullptr;
+    if (fn == nullptr)
+        return HttpResponse::json(503, make_error_json("vise-menu dev_action symbol unavailable"));
+
+    JsonCursor cur{body, 0u};
+    if (!cur.consume('{'))
+        return HttpResponse::json(400, make_error_json("expected JSON object"));
+
+    std::string action;
+    std::string key;
+    bool has_action = false;
+    cur.skip_ws();
+    if (!cur.consume('}')) {
+        for (;;) {
+            std::string field;
+            if (!cur.parse_string(field) || !cur.consume(':'))
+                return HttpResponse::json(400, make_error_json("malformed JSON object"));
+            if (field == "action") {
+                if (!cur.parse_string(action))
+                    return HttpResponse::json(400, make_error_json("'action' must be a string"));
+                has_action = true;
+            } else if (field == "key") {
+                if (!cur.parse_string(key))
+                    return HttpResponse::json(400, make_error_json("'key' must be a string"));
+            } else if (!cur.skip_value()) {
+                return HttpResponse::json(400, make_error_json("invalid JSON value"));
+            }
+            if (cur.consume(','))
+                continue;
+            if (cur.consume('}'))
+                break;
+            return HttpResponse::json(400, make_error_json("expected ',' or '}'"));
+        }
+    }
+    cur.skip_ws();
+    if (cur.pos != cur.src.size())
+        return HttpResponse::json(400, make_error_json("trailing content after JSON object"));
+    if (!has_action || action.empty())
+        return HttpResponse::json(400, make_error_json("missing non-empty 'action' field"));
+    if (action.find('\0') != std::string::npos || key.find('\0') != std::string::npos)
+        return HttpResponse::json(400, make_error_json("menu action and key must not contain NUL bytes"));
+
+    const vise_status_t st = fn(action.c_str(), key.empty() ? nullptr : key.c_str());
+    if (st == VISE_OK)
+        return HttpResponse::json(200, R"({"ok":true,"queued":true})");
+    if (st == VISE_ERR_INVALID_ARG)
+        return HttpResponse::json(400, make_error_json("invalid menu action or key"));
+    if (st == VISE_ERR_OUT_OF_MEMORY)
+        return HttpResponse::json(429, make_error_json("menu action queue is full"));
+    if (st == VISE_ERR_UNAVAILABLE)
+        return HttpResponse::json(503, make_error_json("vise-menu runtime unavailable"));
+    return HttpResponse::json(500, make_error_json("failed to enqueue menu action"));
 }
 
 DevBridge::HttpResponse DevBridge::handle_screenshot(std::string_view query) const

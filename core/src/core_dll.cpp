@@ -7205,6 +7205,7 @@ private:
                 vise_luau_dev_reload_fn luau_reload = nullptr;
                 vise_luau_dev_eval_fn luau_eval = nullptr;
                 vise_menu_dev_state_fn menu_state = nullptr;
+                vise_menu_dev_action_fn menu_action = nullptr;
             };
 
             DevBridgeRuntimeState dev_bridge_state{};
@@ -7229,6 +7230,7 @@ private:
                         state.luau_reload = nullptr;
                         state.luau_eval = nullptr;
                         state.menu_state = nullptr;
+                        state.menu_action = nullptr;
                     }
                     bridge.stop();
                 }
@@ -7323,6 +7325,10 @@ private:
                 db_cb.get_menu_state = [&dev_bridge_state]() {
                     std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
                     return dev_bridge_state.menu_state;
+                };
+                db_cb.get_menu_action = [&dev_bridge_state]() {
+                    std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                    return dev_bridge_state.menu_action;
                 };
                 db_cb.capture_screenshot = [](uint32_t timeout_ms) {
                     vise::core::DevBridgeScreenshot out{};
@@ -10170,6 +10176,9 @@ private:
                 const auto menu_dev_state =
                     manager.find_loaded_symbol<vise_menu_dev_state_fn>(
                         "vise_menu_dev_state", "vise-menu.asi");
+                const auto menu_dev_action =
+                    manager.find_loaded_symbol<vise_menu_dev_action_fn>(
+                        "vise_menu_dev_action", "vise-menu.asi");
                 std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
                 dev_bridge_state.build = matched_profile->build;
                 dev_bridge_state.core = &core;
@@ -10178,6 +10187,7 @@ private:
                 dev_bridge_state.luau_reload = luau_dev_reload;
                 dev_bridge_state.luau_eval = luau_dev_eval;
                 dev_bridge_state.menu_state = menu_dev_state;
+                dev_bridge_state.menu_action = menu_dev_action;
             }
             struct DevBridgeSessionGuard {
                 DevBridgeStopGuard& outer;

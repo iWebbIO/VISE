@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dev_action_queue.hpp"
+
 #include "hover_preview_target.hpp"
 #include "save_protection.hpp"
 #include "preview.hpp"
@@ -425,6 +427,57 @@ public:
             set_open(true);
         }
     }
+    // Enqueues a remote/DevBridge action from any thread (Issue #219).
+    vise::menu::DevActionEnqueueResult enqueue_dev_action(std::string_view kind_name,
+                                              std::string_view key = {}) noexcept {
+        return dev_actions_.enqueue_named(kind_name, key);
+    }
+    // Drains queued remote/DevBridge actions on the overlay thread before
+    // publishing input-capture state. Drops queued actions when not foreground
+    // or while capturing a row key binding.
+    std::size_t apply_dev_actions(bool foreground) {
+        if (!foreground || key_capture_active_) {
+            dev_actions_.clear();
+            return 0u;
+        }
+        return dev_actions_.drain([this](const vise::menu::DevAction& action) {
+            switch (action.kind) {
+            case vise::menu::DevActionKind::Open:
+                set_open(true);
+                break;
+            case vise::menu::DevActionKind::Close:
+                set_open(false);
+                break;
+            case vise::menu::DevActionKind::Toggle:
+                toggle_open();
+                break;
+            case vise::menu::DevActionKind::Up:
+                if (open_) nav_up();
+                break;
+            case vise::menu::DevActionKind::Down:
+                if (open_) nav_down();
+                break;
+            case vise::menu::DevActionKind::Left:
+                if (open_) nav_left();
+                break;
+            case vise::menu::DevActionKind::Right:
+                if (open_) nav_right();
+                break;
+            case vise::menu::DevActionKind::Select:
+                if (open_) nav_select();
+                break;
+            case vise::menu::DevActionKind::Back:
+                if (open_) nav_back();
+                break;
+            case vise::menu::DevActionKind::RunAction:
+                (void)run_row_by_id(action.key_view());
+                break;
+            case vise::menu::DevActionKind::None:
+            default:
+                break;
+            }
+        });
+    }
     [[nodiscard]] bool has_visible_content(const HudState& hud) const noexcept;
     [[nodiscard]] MenuPanelBounds menu_panel_bounds(float screen_w, float screen_h) const noexcept;
 
@@ -544,6 +597,7 @@ private:
     MenuSettings settings_{};
     bool open_ = false;
     std::atomic<bool> open_requested_{false};
+    vise::menu::MenuDevActionQueue dev_actions_{};
     std::string current_menu_id_ = "main";
     std::vector<std::string> nav_stack_;
     std::vector<std::string> nav_titles_;
