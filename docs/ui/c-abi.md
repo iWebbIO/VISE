@@ -138,6 +138,15 @@ The `phone_contact_callable_*` entries follow `phone_overlay_set`;
 `text_override`, `phone_select_watch` and `phone_select_poll` follow `picture_source` (after the `prompt_show_for`, `prompt_shown` and `picture_key` entries).
 `phone_app_dot(ctx, id, on)` follows `save_data_reset`. Pass the registered tile ID
 and 1 to show its notification dot or 0 to clear it.
+`pause_close(ctx)` follows `phone_app_dot`. It enqueues the title's
+close-UI-apps command onto the UI thread without synthesizing input and is safe
+to call from any thread while the Pause Menu is open. It returns `VISE_OK` when
+the close request was accepted, `VISE_ERR_INVALID_ARG` when `ctx` is null,
+`VISE_ERR_UNAVAILABLE` when the Pause Menu is not open or the UI app manager is
+not active, `VISE_ERR_NOT_SUPPORTED` when the close symbol could not be
+verified on this build (or was disabled after a fault), and
+`VISE_ERR_INTERNAL` if the call faults (disabling `pause_close` until game
+restart).
 Check that
 `size >= offsetof(field) + sizeof(field)` and the function pointer is non-null
 before calling any of them. The Luau plugin binds older tables and returns
