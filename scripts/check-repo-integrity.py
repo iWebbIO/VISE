@@ -1380,6 +1380,52 @@ def check_site_data_parity(
     )
     return CheckResult(check_name, passed, summary, stats, diags)
 
+
+_INTERNAL_VISE_BUILTINS = frozenset({
+    "VISE::_SET_UPDATE_REMINDER",  # internal vise-menu <-> core control native
+    "VISE::_CREATE_OBJECT_POLL",   # pending upstream Luau stub/validator sync (#435)
+    "VISE::_CREATE_PED_POLL",      # pending upstream Luau stub/validator sync (#435)
+})
+
+
+def check_vise_builtin_parity(repo_root: pathlib.Path) -> CheckResult:
+    """Ensure every public VISE::_* native in core/ appears in stubs, validator, profiler, and console."""
+    diagnostics: list[Diagnostic] = []
+    core_names: set[str] = set()
+    for base in (repo_root / "core" / "src", repo_root / "core" / "include"):
+        if not base.exists():
+            continue
+        for p in base.rglob("*"):
+            if p.suffix not in {".cpp", ".hpp", ".h"}:
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            core_names.update(re.findall(r'"(VISE::_[A-Z0-9_]+)"', txt))
+    public_names = sorted(core_names - _INTERNAL_VISE_BUILTINS)
+
+    targets = [
+        ("sdk/luau/vise.d.luau", repo_root / "sdk" / "luau" / "vise.d.luau"),
+        ("scripts/validate-luau-scripts.py", repo_root / "scripts" / "validate-luau-scripts.py"),
+        ("scripts/vise-luau-prof.py", repo_root / "scripts" / "vise-luau-prof.py"),
+        ("plugins/vise-console/src/console_engine.cpp", repo_root / "plugins" / "vise-console" / "src" / "console_engine.cpp"),
+    ]
+    for label, path in targets:
+        if not path.exists():
+            diagnostics.append(Diagnostic(check="vise-builtin-parity", severity="error", path=label, message=f"Missing file: {label}"))
+            continue
+        txt = path.read_text(encoding="utf-8", errors="replace")
+        missing = [n for n in public_names if f'"{n}"' not in txt]
+        for n in missing:
+            diagnostics.append(Diagnostic(check="vise-builtin-parity", severity="error", path=label, message=f"Missing VISE builtin {n}"))
+
+    passed = not diagnostics
+    summary = (
+        f"{len(public_names)} public VISE::_* natives in parity across 4 surfaces"
+        if passed
+        else f"{len(diagnostics)} missing VISE::_* builtin reference(s)"
+    )
+    return CheckResult(name="vise-builtin-parity", passed=passed, summary=summary, diagnostics=diagnostics)
+
+
 def run_all_checks(repo_root: pathlib.Path) -> tuple[bool, list[CheckResult]]:
     """Run all deterministic repository integrity checks against repo_root."""
     results = [
@@ -1400,6 +1446,7 @@ def run_all_checks(repo_root: pathlib.Path) -> tuple[bool, list[CheckResult]]:
             repo_root / "scripts" / "validate-luau-scripts.py",
             repo_root=repo_root,
         ),
+        check_vise_builtin_parity(repo_root),
         check_watcher_size_cap(
             (
                 repo_root / "scripts" / "examples",

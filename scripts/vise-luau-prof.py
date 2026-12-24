@@ -387,6 +387,11 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x56495345434E5452",
         "signature": "f32,f32,f32,f32->i32",  # x, y, z, max distance
     },
+    "VISE::_PHONE_PLAY_SOUND": {
+        "name": "VISE::_PHONE_PLAY_SOUND",
+        "hash": "0x5649534550485331",
+        "signature": "u32->b",
+    },
     "VISE::_PHONE_NOTIFY": {
         "name": "VISE::_PHONE_NOTIFY",
         "hash": "0x5649534550484E31",
