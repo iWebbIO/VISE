@@ -14,7 +14,7 @@
 namespace vise_menu {
 
 inline constexpr std::uintmax_t kMaxLocaleFileBytes = 4u * 1024u * 1024u;
-inline constexpr std::size_t    kMaxLocaleEntries   = 8192u;
+inline constexpr std::size_t    kMaxLocaleEntries   = 32768u;
 inline constexpr std::string_view kDefaultLanguageCode = "en";
 inline constexpr std::string_view kZhCnLanguageCode    = "zh-CN";
 

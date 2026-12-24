@@ -2391,7 +2391,8 @@ bool parse_locale_json(std::string_view raw,
                 if (!val.empty()) {
                     display_name = std::move(val);
                 }
-            } else if (!key.empty() && !val.empty() && parsed.size() < kMaxLocaleEntries) {
+            } else if (!key.empty() && !val.empty() &&
+                       (parsed.size() < kMaxLocaleEntries || parsed.find(key) != parsed.end())) {
                 parsed[std::move(key)] = std::move(val);
             }
         } else {
