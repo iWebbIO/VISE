@@ -316,6 +316,7 @@ void test_refuses_without_a_task_token()
     auto ctx = valid_call(1u, 0.0f, 0.0f, 30.0f, 0.0f);
     CHECK(vise::core::ped_spawn_native(&native, ctx) == VISE_OK);
     CHECK(ctx.return_i32() == 0);
+    CHECK(g_request_calls == 0);
     CHECK(g_variant_calls == 0);
     CHECK(g_pin_calls == 0);
 }

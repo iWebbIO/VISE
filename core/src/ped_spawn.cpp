@@ -435,6 +435,17 @@ vise_status_t ped_spawn_native(void* user, NativeCallContext& ctx) noexcept
     // Suppress nested game-hook evaluation while submitting the already-evaluated spawn.
     SpawnInterceptor::ScopedBypass game_hook_bypass;
 
+    uint32_t token = 0u;
+    if (use_variant_path) {
+        token = native.find_ped_task_token();
+        if (token == 0u) {
+            // No task token means the dispatcher cannot bind the spawn; refuse
+            // it before streaming the model or touching the script heap.
+            ctx.set_return_i32(0);
+            return VISE_OK;
+        }
+    }
+
     // Ask streaming to bring the model in once. A model already requested on
     // this native is still spawned; repeating REQUEST_MODEL is the hitch.
     if (!model_is_hot(native, model)) {
@@ -451,14 +462,7 @@ vise_status_t ped_spawn_native(void* user, NativeCallContext& ctx) noexcept
     // native and the current script program's ped task token. The direct
     // handler below is kept for the offline tests; it returns a small task
     // handle, not the pinned task object the variant returns.
-    if (native.natives && native.find_ped_task_token) {
-        const uint32_t token = native.find_ped_task_token();
-        if (token == 0u) {
-            // No task token means the dispatcher cannot bind the spawn; refuse
-            // it instead of submitting a call that corrupts the script heap.
-            ctx.set_return_i32(0);
-            return VISE_OK;
-        }
+    if (use_variant_path) {
         NativeCallContext inner{};
         inner.push_u64(model);
         inner.push_u64(pos_lo);
