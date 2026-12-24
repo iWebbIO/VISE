@@ -861,6 +861,90 @@ bool test_bearer_auth_401()
     return true;
 }
 
+struct RawHttpResp { bool connected = false; int status = 0; };
+RawHttpResp raw_http_send(uint16_t port, const std::string& raw)
+{
+    RawHttpResp resp{};
+#ifdef _WIN32
+    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == INVALID_SOCKET)
+        return resp;
+#else
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0)
+        return resp;
+#endif
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+#ifdef _WIN32
+        closesocket(sock);
+#else
+        close(sock);
+#endif
+        return resp;
+    }
+    resp.connected = true;
+    send(sock, raw.data(), static_cast<int>(raw.size()), 0);
+    std::string buf;
+    char chunk[1024];
+    for (;;) {
+        const int n = static_cast<int>(recv(sock, chunk, sizeof(chunk), 0));
+        if (n <= 0)
+            break;
+        buf.append(chunk, static_cast<std::size_t>(n));
+    }
+#ifdef _WIN32
+    closesocket(sock);
+#else
+    close(sock);
+#endif
+    const auto sp = buf.find(' ');
+    if (sp != std::string::npos && sp + 4u <= buf.size()) {
+        resp.status = std::atoi(buf.c_str() + sp + 1u);
+    }
+    return resp;
+}
+
+bool test_duplicate_content_length_and_early_auth()
+{
+    vise::core::DevBridge bridge{};
+    vise::core::DevBridgeConfig cfg{};
+    cfg.enabled = true;
+    cfg.bind_address = "127.0.0.1";
+    cfg.port = 0u;
+    cfg.token = "early-auth-secret";
+
+    CHECK(bridge.start(cfg, {}));
+    const uint16_t port = bridge.bound_port();
+    CHECK(port != 0u);
+
+    // Duplicate Content-Length headers must be rejected with 400 Bad Request.
+    const std::string dup_req =
+        "POST /v1/health HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Authorization: Bearer early-auth-secret\r\n"
+        "Content-Length: 2\r\n"
+        "Content-Length: 5\r\n"
+        "\r\n{}";
+    const auto dup_resp = raw_http_send(port, dup_req);
+    CHECK(dup_resp.connected && dup_resp.status == 400);
+
+    // Unauthenticated request claiming a huge body must return 401 before body read / 413.
+    const std::string unauth_huge =
+        "POST /v1/health HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Content-Length: 9999999\r\n"
+        "\r\n";
+    const auto early_resp = raw_http_send(port, unauth_huge);
+    CHECK(early_resp.connected && early_resp.status == 401);
+
+    bridge.stop();
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -876,7 +960,8 @@ int main()
         test_checksums_and_png_encoder() &&
         test_pixel_conversion_and_downscale() &&
         test_loopback_rejection_and_http_endpoints() &&
-        test_bearer_auth_401();
+        test_bearer_auth_401() &&
+        test_duplicate_content_length_and_early_auth();
 
 #ifdef _WIN32
     WSACleanup();

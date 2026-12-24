@@ -1616,10 +1616,21 @@ void DevBridge::handle_client(intptr_t client_socket) noexcept
                 if (colon != std::string_view::npos) {
                     const std::string key = to_ascii_lower(trim_ows(hline.substr(0u, colon)));
                     const std::string_view val = trim_ows(hline.substr(colon + 1u));
+                    if (key == "content-length" && req.headers.find(key) != req.headers.end()) {
+                        send_response(HttpResponse::json(400, make_error_json("duplicate Content-Length header")));
+                        return;
+                    }
                     req.headers[key] = std::string(val);
                 }
                 pos = next + 2u;
             }
+        }
+
+        if (!check_auth(req)) {
+            HttpResponse unauth = HttpResponse::json(401, make_error_json("unauthorized"));
+            unauth.extra_headers.emplace_back("WWW-Authenticate", "Bearer");
+            send_response(unauth);
+            return;
         }
 
         std::size_t content_length = 0u;
@@ -1651,13 +1662,6 @@ void DevBridge::handle_client(intptr_t client_socket) noexcept
                 return;
             }
             req.body.append(chunk, static_cast<std::size_t>(got));
-        }
-
-        if (!check_auth(req)) {
-            HttpResponse unauth = HttpResponse::json(401, make_error_json("unauthorized"));
-            unauth.extra_headers.emplace_back("WWW-Authenticate", "Bearer");
-            send_response(unauth);
-            return;
         }
 
         send_response(route_request(req));
