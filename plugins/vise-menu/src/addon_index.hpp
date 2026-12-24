@@ -26,6 +26,15 @@ struct AddonPackage {
     std::uint64_t hash = 0;
 };
 
+[[nodiscard]] inline std::ifstream open_regular_file(const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto state = std::filesystem::symlink_status(path, ec);
+    if (ec || !std::filesystem::is_regular_file(state)) {
+        return {};
+    }
+    return std::ifstream(path);
+}
+
 [[nodiscard]] inline std::ifstream open(const std::filesystem::path& local) {
     // An empty current index is authoritative. Never fall back on read errors.
     std::error_code ec;
@@ -33,7 +42,7 @@ struct AddonPackage {
     const auto state = std::filesystem::symlink_status(current, ec);
     if (state.type() == std::filesystem::file_type::not_found &&
         (!ec || ec == std::errc::no_such_file_or_directory)) {
-        return std::ifstream(local / "VehicleSDKStudio" / "addons.tsv");
+        return open_regular_file(local / "VehicleSDKStudio" / "addons.tsv");
     }
     if (ec || !std::filesystem::is_regular_file(state)) {
         return {};
@@ -46,6 +55,19 @@ struct AddonPackage {
         return false;
     }
     return id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string_view::npos;
+}
+
+[[nodiscard]] inline bool addon_name_ok(std::string_view name) noexcept {
+    if (name.empty() || name.size() > kMaxAddonNameLength) {
+        return false;
+    }
+    for (const char ch : name) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c < 0x20u || c == 0x7Fu) {
+            return false;
+        }
+    }
+    return true;
 }
 
 [[nodiscard]] inline std::optional<std::uint64_t> parse_hex64(std::string_view hex) noexcept {
@@ -189,7 +211,7 @@ template <typename HashFn>
     const std::string id = copy.substr(0u, tab1);
     const std::string hex = copy.substr(tab1 + 1u, tab2 - tab1 - 1u);
     std::string name = copy.substr(tab2 + 1u);
-    if (!addon_id_ok(id) || name.empty() || name.size() > kMaxAddonNameLength) {
+    if (!addon_id_ok(id) || !addon_name_ok(name)) {
         return std::nullopt;
     }
     const auto hex_hash = parse_hex64(hex);

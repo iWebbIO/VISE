@@ -5080,6 +5080,33 @@ void test_forge_addon_index() {
         CHECK(forge_index::filter_addons({}, "kestrel").empty());
         CHECK(forge_index::filter_addons({}, "  ").empty());
     }
+
+    // Reject ASCII control characters (including embedded tabs and DEL) in display names.
+    {
+        std::ostringstream text;
+        text << line_of("id_tab", "Bad\tName") << '\n';
+        text << line_of("id_bell", std::string("Bad") + '\x07' + "Name") << '\n';
+        text << line_of("id_del", std::string("Bad") + '\x7F' + "Name") << '\n';
+        text << line_of("id_ok", "Clean Name") << '\n';
+        std::istringstream in(text.str());
+        const auto rows = forge_index::load_addons(in, hash_id);
+        CHECK(rows.size() == 1u);
+        CHECK(rows[0].id == "id_ok" && rows[0].name == "Clean Name");
+    }
+
+    // Legacy VehicleSDKStudio/addons.tsv fallback must reject symlinks just like VehicleForge.
+    {
+        ScopedTempDir fixture("addon_legacy_symlink");
+        const auto old_dir = fixture.path / "VehicleSDKStudio";
+        std::filesystem::create_directories(old_dir);
+        const auto target = fixture.path / "target.tsv";
+        std::ofstream(target) << line_of("id_sym", "Symlinked") << '\n';
+        std::error_code ec;
+        std::filesystem::create_symlink(target, old_dir / "addons.tsv", ec);
+        if (!ec) {
+            CHECK(forge_index::load_index(fixture.path, hash_id).empty());
+        }
+    }
 }
 
 void test_sony_hid_reports() {
