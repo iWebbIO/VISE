@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>VISE — GTA VI 1.0.2.1 Modding &amp; Reverse-Engineering Hub</title>
-  <meta name="description" content="Open-source MIT-licensed C11, C++20 (ABI 1.6), ViceHook 0.9.1/ScriptHook-VI compat, and Luau modding framework &amp; GTA VI 1.0.2.1 RE Hub: native function hooks, pause-menu callbacks, cooperative fibers, 2D HUD draw API, host events, ui_kit, vise.perf, 6,829 binary-verified natives, 991 deep-disassembled natives across 17 RE datasets, 329 base vehicles (402 trainer presets), 117 weapons, and 227 ECS components.">
+  <meta name="description" content="Open-source MIT-licensed C11, C++20 (ABI 1.10), ViceHook 0.34.0/ScriptHook-VI compat, and Luau modding framework &amp; GTA VI 1.0.2.1 RE Hub: native function hooks, pause-menu callbacks, cooperative fibers, 2D HUD draw API, host events, ui_kit, vise.perf, 6,829 binary-verified natives, 991 deep-disassembled natives across 17 RE datasets, 329 base vehicles (402 trainer presets), 117 weapons, and 227 ECS components.">
   <meta name="theme-color" content="#211f2c">
   <meta property="og:title" content="VISE — GTA VI 1.0.2.1 Modding &amp; Reverse-Engineering Hub">
-  <meta property="og:description" content="C++20 ABI 1.6 (hooks, pause_menu, fibers, 2D HUD, events, keyboard, menu_ext), ViceHook 0.9.1 &amp; ScriptHook-VI compat, Luau ui_kit/game_ui/perf/canvases, plus 6,829 verified GTA VI 1.0.2.1 natives, 991 deep-audited natives, 329 base vehicles (402 trainer presets), 117 weapons, and 227 ECS components.">
+  <meta property="og:description" content="C++20 ABI 1.10 (hooks, pause_menu, fibers, 2D HUD, events, keyboard, menu_ext), ViceHook 0.34.0 &amp; ScriptHook-VI compat, Luau ui_kit/game_ui/perf/canvases, plus 6,829 verified GTA VI 1.0.2.1 natives, 991 deep-audited natives, 329 base vehicles (402 trainer presets), 117 weapons, and 227 ECS components.">
   <meta property="og:image" content="assets/banner.jpg">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23131416'/%3E%3Cpath d='M14 16h10l8 24 8-24h10L36 50h-8L14 16z' fill='%23f08a4b'/%3E%3C/svg%3E">
   <link rel="preload" href="fonts/outfit/outfit-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
@@ -82,7 +82,7 @@
         <div class="build">GTA VI &nbsp;1.0.2.1</div>
         <h1 id="project-title">VI Script Extender</h1>
         <nav class="project-links" aria-label="Project links">
-          <a href="https://github.com/letilav0/VISE/releases/latest" target="_blank" rel="noopener noreferrer">Download <span id="release-version">v0.9.5</span></a>
+          <a href="https://github.com/letilav0/VISE/releases/latest" target="_blank" rel="noopener noreferrer">Download <span id="release-version">v1.0.1</span></a>
           <a href="https://github.com/letilav0/VISE" target="_blank" rel="noopener noreferrer">View on GitHub</a>
           <a href="https://fluxer.gg/qVj9nZUv" target="_blank" rel="noopener noreferrer">Join Fluxer</a>
         </nav>
@@ -118,7 +118,7 @@
       </div>
     </nav>
 
-    <!-- Modding Framework, ABI 1.6 & Compatibility Reference -->
+    <!-- Modding Framework, ABI 1.10 & Compatibility Reference -->
     <section hidden class="section framework-section" id="framework">
       <div class="container">
         <div class="section-header">
@@ -137,7 +137,7 @@
           <div class="fw-toolbar">
             <div class="search-wrap fw-search-wrap">
               <span class="search-icon" aria-hidden="true">&#8981;</span>
-              <label class="sr-only" for="fw-search">Search VISE framework APIs, C ABI 1.6 primitives, ViceHook/SHVI compat, or Luau libraries</label>
+              <label class="sr-only" for="fw-search">Search VISE framework APIs, C ABI 1.10 primitives, ViceHook/SHVI compat, or Luau libraries</label>
               <input
                 id="fw-search"
                 class="search-input"
@@ -1368,7 +1368,7 @@
             </div>
             <figcaption>
               <strong>VISE architecture</strong>
-              <span>Windows x64 <code>xinput1_4.dll</code> proxy &amp; Linux x64 <code>LD_PRELOAD</code> runtime sharing one C ABI 1.6</span>
+              <span>Windows x64 <code>xinput1_4.dll</code> proxy &amp; Linux x64 <code>LD_PRELOAD</code> runtime sharing one C ABI 1.10</span>
             </figcaption>
           </figure>
         </div>
