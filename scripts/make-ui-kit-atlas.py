@@ -155,7 +155,7 @@ local function decode_utf8(text: string): { number }
 end
 """.strip("\n")
 
-gdi = ctypes.windll.gdi32
+gdi = ctypes.windll.gdi32 if hasattr(ctypes, "windll") else None
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -181,27 +181,34 @@ class ABC(ctypes.Structure):
     _fields_ = [("abcA", ctypes.c_int), ("abcB", ctypes.c_uint), ("abcC", ctypes.c_int)]
 
 
-gdi.CreateFontW.restype = wt.HANDLE
-gdi.CreateFontW.argtypes = [ctypes.c_int] * 5 + [wt.DWORD] * 8 + [wt.LPCWSTR]
-gdi.CreateCompatibleDC.restype = wt.HANDLE
-gdi.CreateDIBSection.restype = wt.HANDLE
-gdi.CreateDIBSection.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.UINT, ctypes.POINTER(ctypes.c_void_p),
-                                 wt.HANDLE, wt.DWORD]
-gdi.SelectObject.restype = wt.HANDLE
-gdi.SelectObject.argtypes = [wt.HANDLE, wt.HANDLE]
-gdi.TextOutW.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_int, wt.LPCWSTR, ctypes.c_int]
-gdi.GetTextFaceW.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPWSTR]
-gdi.GetTextMetricsW.argtypes = [wt.HANDLE, ctypes.c_void_p]
-gdi.GetCharABCWidthsW.argtypes = [wt.HANDLE, wt.UINT, wt.UINT, ctypes.c_void_p]
-gdi.SetTextColor.argtypes = [wt.HANDLE, wt.DWORD]
-gdi.SetBkMode.argtypes = [wt.HANDLE, ctypes.c_int]
-gdi.DeleteObject.argtypes = [wt.HANDLE]
-gdi.DeleteDC.argtypes = [wt.HANDLE]
-gdi.CreateCompatibleDC.argtypes = [wt.HANDLE]
-gdi.AddFontResourceExW.argtypes = [wt.LPCWSTR, wt.DWORD, ctypes.c_void_p]
-gdi.TextOutW.restype = wt.BOOL
-gdi.GdiFlush.restype = wt.BOOL
-gdi.GdiFlush.argtypes = []
+if gdi is not None:
+    gdi.CreateFontW.restype = wt.HANDLE
+    gdi.CreateFontW.argtypes = [ctypes.c_int] * 5 + [wt.DWORD] * 8 + [wt.LPCWSTR]
+    gdi.CreateCompatibleDC.restype = wt.HANDLE
+    gdi.CreateDIBSection.restype = wt.HANDLE
+    gdi.CreateDIBSection.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.UINT, ctypes.POINTER(ctypes.c_void_p),
+                                     wt.HANDLE, wt.DWORD]
+    gdi.SelectObject.restype = wt.HANDLE
+    gdi.SelectObject.argtypes = [wt.HANDLE, wt.HANDLE]
+    gdi.TextOutW.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_int, wt.LPCWSTR, ctypes.c_int]
+    gdi.GetTextFaceW.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPWSTR]
+    gdi.GetTextMetricsW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+    gdi.GetCharABCWidthsW.argtypes = [wt.HANDLE, wt.UINT, wt.UINT, ctypes.c_void_p]
+    gdi.SetTextColor.argtypes = [wt.HANDLE, wt.DWORD]
+    gdi.SetBkMode.argtypes = [wt.HANDLE, ctypes.c_int]
+    gdi.DeleteObject.argtypes = [wt.HANDLE]
+    gdi.DeleteDC.argtypes = [wt.HANDLE]
+    gdi.CreateCompatibleDC.argtypes = [wt.HANDLE]
+    gdi.AddFontResourceExW.argtypes = [wt.LPCWSTR, wt.DWORD, ctypes.c_void_p]
+    gdi.TextOutW.restype = wt.BOOL
+    gdi.GdiFlush.restype = wt.BOOL
+    gdi.GdiFlush.argtypes = []
+
+
+def _require_gdi():
+    if gdi is None:
+        raise SystemExit("GDI font rasterization requires Windows (ctypes.windll.gdi32 unavailable).")
+    return gdi
 
 
 def png(path: str, w: int, h: int, rgba: bytearray) -> None:
@@ -418,6 +425,7 @@ def place_font(at: Atlas, face: str, size: int, ascent: int, descent: int, line:
 def gdi_font(path: str, face: str, size: int, weight: int, chars: list[int],
              squeeze: float = 1.0) -> tuple:
     """squeeze < 1 asks GDI for narrower glyphs (the kit's stand-in condensed faces)."""
+    gdi = _require_gdi()
     hdc = gdi.CreateCompatibleDC(None)
     made = []  # objects to delete once nothing selects them
     first_font = None  # the DC's own font and bitmap, put back before the deletes
@@ -538,7 +546,7 @@ def main() -> None:
     else:
         path = os.path.abspath(opt("--ttf") or "")
         face = opt("--face", "Roboto Medium") or "Roboto Medium"
-        if not gdi.AddFontResourceExW(path, 0x10, None):
+        if not _require_gdi().AddFontResourceExW(path, 0x10, None):
             sys.exit(f"could not load {path}")
         # condensed / heavy: narrowed by GDI, stand-ins for the game's condensed faces
         for fname, weight, squeeze in (("plain", 400, 1.0), ("bold", 700, 1.0),
