@@ -1426,6 +1426,90 @@ def check_vise_builtin_parity(repo_root: pathlib.Path) -> CheckResult:
     return CheckResult(name="vise-builtin-parity", passed=passed, summary=summary, diagnostics=diagnostics)
 
 
+
+_LUAU_EXPORT_DECL_RE = re.compile(
+    r"\bVISE_PLUGIN_EXPORT(?:\s|\\\r?\n)+[\w\*]+(?:\s|\\\r?\n)+VISE_CALL(?:\s|\\\r?\n)+(vise_luau_[a-z0-9_]+)\b"
+)
+_SMOKE_LUAU_EXPORTS_RE = re.compile(r"\$luauExports\s*=\s*\$abiExports\s*\+\s*@\(([^)]+)\)")
+
+
+def check_luau_smoke_exports(repo_root: pathlib.Path) -> CheckResult:
+    """Verify vise_luau_* plugin exports match $luauExports in smoke-offline-sdk-consumer.ps1."""
+    diagnostics: list[Diagnostic] = []
+    inc_dir = repo_root / "plugins" / "luau" / "include"
+    src_dir = repo_root / "plugins" / "luau" / "src"
+    ps1_path = repo_root / "scripts" / "smoke-offline-sdk-consumer.ps1"
+
+    for label, p in (
+        ("plugins/luau/include", inc_dir),
+        ("plugins/luau/src", src_dir),
+        ("scripts/smoke-offline-sdk-consumer.ps1", ps1_path),
+    ):
+        if not p.exists():
+            diagnostics.append(
+                Diagnostic(check="luau-smoke-exports", severity="error", path=label, message=f"Missing path: {label}")
+            )
+    if diagnostics:
+        return CheckResult(
+            name="luau-smoke-exports",
+            passed=False,
+            summary="Missing Luau export source or smoke script",
+            diagnostics=diagnostics,
+        )
+
+    source_exports: set[str] = set()
+    for path_item in list(inc_dir.rglob("*.h")) + list(src_dir.rglob("*.cpp")):
+        txt = path_item.read_text(encoding="utf-8", errors="replace")
+        for m in _LUAU_EXPORT_DECL_RE.finditer(txt):
+            source_exports.add(m.group(1))
+
+    ps1_txt = ps1_path.read_text(encoding="utf-8", errors="replace")
+    match = _SMOKE_LUAU_EXPORTS_RE.search(ps1_txt)
+    if not match:
+        diagnostics.append(
+            Diagnostic(
+                check="luau-smoke-exports",
+                severity="error",
+                path="scripts/smoke-offline-sdk-consumer.ps1",
+                message="Could not locate $luauExports allowlist definition",
+            )
+        )
+        return CheckResult(
+            name="luau-smoke-exports",
+            passed=False,
+            summary="Missing $luauExports allowlist",
+            diagnostics=diagnostics,
+        )
+
+    allowlist = set(re.findall(r"'(vise_luau_[a-z0-9_]+)'", match.group(1)))
+    for name in sorted(source_exports - allowlist):
+        diagnostics.append(
+            Diagnostic(
+                check="luau-smoke-exports",
+                severity="error",
+                path="scripts/smoke-offline-sdk-consumer.ps1",
+                message=f"Export {name} missing from $luauExports allowlist",
+            )
+        )
+    for name in sorted(allowlist - source_exports):
+        diagnostics.append(
+            Diagnostic(
+                check="luau-smoke-exports",
+                severity="error",
+                path="scripts/smoke-offline-sdk-consumer.ps1",
+                message=f"Stale allowlist entry {name} not exported by plugins/luau",
+            )
+        )
+
+    passed = not diagnostics
+    summary = (
+        f"{len(source_exports)} vise_luau_* exports match offline SDK smoke allowlist"
+        if passed
+        else f"{len(diagnostics)} vise_luau_* smoke export drift issue(s)"
+    )
+    return CheckResult(name="luau-smoke-exports", passed=passed, summary=summary, diagnostics=diagnostics)
+
+
 def run_all_checks(repo_root: pathlib.Path) -> tuple[bool, list[CheckResult]]:
     """Run all deterministic repository integrity checks against repo_root."""
     results = [
@@ -1447,6 +1531,7 @@ def run_all_checks(repo_root: pathlib.Path) -> tuple[bool, list[CheckResult]]:
             repo_root=repo_root,
         ),
         check_vise_builtin_parity(repo_root),
+        check_luau_smoke_exports(repo_root),
         check_watcher_size_cap(
             (
                 repo_root / "scripts" / "examples",

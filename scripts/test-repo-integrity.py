@@ -133,6 +133,21 @@ def _write_valid_fixture_repo(root: pathlib.Path) -> None:
     (root / "plugins" / "luau" / "src" / "input_keys.cpp").write_text(
         MINIMAL_CPP_KEYS, encoding="utf-8"
     )
+    (root / "plugins" / "luau" / "include").mkdir(parents=True, exist_ok=True)
+    (root / "plugins" / "luau" / "include" / "vise_luau.h").write_text(
+        "VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_dev_eval(void);\n",
+        encoding="utf-8",
+    )
+    (root / "plugins" / "luau" / "src").mkdir(parents=True, exist_ok=True)
+    (root / "plugins" / "luau" / "src" / "plugin.cpp").write_text(
+        'extern "C" VISE_PLUGIN_EXPORT int32_t VISE_CALL vise_luau_has_ui_handlers(int32_t) noexcept;\n',
+        encoding="utf-8",
+    )
+    (root / "scripts" / "smoke-offline-sdk-consumer.ps1").write_text(
+        "$abiExports = @('vise_plugin_init', 'vise_plugin_shutdown')\n"
+        "$luauExports = $abiExports + @('vise_luau_dev_eval', 'vise_luau_has_ui_handlers')\n",
+        encoding="utf-8",
+    )
     (root / "plugins" / "vise-console" / "src").mkdir(parents=True, exist_ok=True)
     (root / "plugins" / "vise-console" / "src" / "console_engine.cpp").write_text(
         '// minimal console builtins fixture\n', encoding="utf-8"
@@ -735,8 +750,8 @@ class CliAndRealRepoTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             payload = json.loads(buf.getvalue())
             self.assertTrue(payload["passed"])
-            self.assertEqual(payload["checks_total"], 12)
-            self.assertEqual(payload["checks_passed"], 12)
+            self.assertEqual(payload["checks_total"], 13)
+            self.assertEqual(payload["checks_passed"], 13)
             self.assertEqual(payload["error_count"], 0)
 
             # Introduce an oversized script and verify non-zero exit + JSON error_count.
@@ -760,6 +775,21 @@ class CliAndRealRepoTests(unittest.TestCase):
         ]
         self.assertTrue(all_passed, f"Real repo integrity failures: {failures}")
 
+
+    def test_luau_smoke_exports_detects_missing_and_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _write_valid_fixture_repo(root)
+            (root / "scripts" / "smoke-offline-sdk-consumer.ps1").write_text(
+                "$abiExports = @('vise_plugin_init', 'vise_plugin_shutdown')\n"
+                "$luauExports = $abiExports + @('vise_luau_dev_eval', 'vise_luau_stale')\n",
+                encoding="utf-8",
+            )
+            res = checker.check_luau_smoke_exports(root)
+            self.assertFalse(res.passed)
+            msgs = "\n".join(d.message for d in res.diagnostics)
+            self.assertIn("vise_luau_has_ui_handlers", msgs)
+            self.assertIn("vise_luau_stale", msgs)
 
 if __name__ == "__main__":
     unittest.main()
