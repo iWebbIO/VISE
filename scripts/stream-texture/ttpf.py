@@ -281,6 +281,117 @@ def level_pieces(layout: Layout) -> list[int]:
 
 
 # ---- PNG -> BC mip payloads -----------------------------------------------------------------------
+def _rgb565(r: int, g: int, b: int) -> int:
+    return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+
+
+def _unpack565(c: int) -> tuple[int, int, int]:
+    r5 = (c >> 11) & 0x1F
+    g6 = (c >> 5) & 0x3F
+    b5 = c & 0x1F
+    return ((r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2))
+
+
+def _encode_bc1_block(rgbs: list[tuple[int, int, int]]) -> bytes:
+    # Choose min/max endpoints by luminance for a fast, deterministic 4-color block.
+    lums = [r * 3 + g * 6 + b for r, g, b in rgbs]
+    c_min = _rgb565(*rgbs[lums.index(min(lums))])
+    c_max = _rgb565(*rgbs[lums.index(max(lums))])
+    if c_max < c_min:
+        c0, c1 = c_min, c_max
+    else:
+        c0, c1 = c_max, c_min
+    p0 = _unpack565(c0)
+    p1 = _unpack565(c1)
+    if c0 > c1:
+        palette = [
+            p0,
+            p1,
+            ((2 * p0[0] + p1[0]) // 3, (2 * p0[1] + p1[1]) // 3, (2 * p0[2] + p1[2]) // 3),
+            ((p0[0] + 2 * p1[0]) // 3, (p0[1] + 2 * p1[1]) // 3, (p0[2] + 2 * p1[2]) // 3),
+        ]
+    else:
+        # Solid/equal endpoints: force 3-color + transparent encoding with index 0..2 only.
+        palette = [
+            p0,
+            p1,
+            ((p0[0] + p1[0]) // 2, (p0[1] + p1[1]) // 2, (p0[2] + p1[2]) // 2),
+        ]
+    bits = 0
+    for i, (r, g, b) in enumerate(rgbs):
+        best_idx = 0
+        best_err = 1 << 30
+        for idx, (pr, pg, pb) in enumerate(palette):
+            dr, dg, db = r - pr, g - pg, b - pb
+            err = dr * dr + dg * dg + db * db
+            if err < best_err:
+                best_err = err
+                best_idx = idx
+        bits |= best_idx << (i * 2)
+    return struct.pack("<HHI", c0, c1, bits)
+
+
+def _encode_bc4_block(vals: list[int]) -> bytes:
+    v_min = min(vals)
+    v_max = max(vals)
+    if v_max > v_min:
+        a0, a1 = v_max, v_min
+        palette = [
+            a0,
+            a1,
+            (6 * a0 + 1 * a1) // 7,
+            (5 * a0 + 2 * a1) // 7,
+            (4 * a0 + 3 * a1) // 7,
+            (3 * a0 + 4 * a1) // 7,
+            (2 * a0 + 5 * a1) // 7,
+            (1 * a0 + 6 * a1) // 7,
+        ]
+    else:
+        a0, a1 = v_min, v_max
+        palette = [a0]
+    bits = 0
+    for i, v in enumerate(vals):
+        best_idx = min(range(len(palette)), key=lambda idx: abs(v - palette[idx]))
+        bits |= best_idx << (i * 3)
+    return bytes((a0, a1)) + bits.to_bytes(6, "little")
+
+
+def _encode_bc_fallback(image, kind: str) -> bytes:
+    rgba = image.convert("RGBA")
+    w, h = rgba.size
+    raw = rgba.tobytes()
+    out = bytearray()
+    bw = (w + 3) // 4
+    bh = (h + 3) // 4
+    for by in range(bh):
+        for bx in range(bw):
+            rgbs: list[tuple[int, int, int]] = []
+            alphas: list[int] = []
+            rs: list[int] = []
+            gs: list[int] = []
+            for py in range(4):
+                sy = min(by * 4 + py, h - 1)
+                for px in range(4):
+                    sx = min(bx * 4 + px, w - 1)
+                    off = (sy * w + sx) * 4
+                    r, g, b, a = raw[off], raw[off + 1], raw[off + 2], raw[off + 3]
+                    rgbs.append((r, g, b))
+                    alphas.append(a)
+                    rs.append(r)
+                    gs.append(g)
+            if kind == "BC1":
+                out += _encode_bc1_block(rgbs)
+            elif kind == "BC3":
+                out += _encode_bc4_block(alphas)
+                out += _encode_bc1_block(rgbs)
+            elif kind == "BC5":
+                out += _encode_bc4_block(rs)
+                out += _encode_bc4_block(gs)
+            else:
+                raise ValueError(kind)
+    return bytes(out)
+
+
 def _compress_bc(image, kind: str) -> bytes:
     import io
     from PIL import Image
@@ -290,15 +401,26 @@ def _compress_bc(image, kind: str) -> bytes:
         # have already been filled by _mip_chain, and compositing would grey them.
         rgb = image.convert("RGBA")
         Image.merge("RGB", rgb.split()[:3]).save(buf, format="DDS", pixel_format="DXT1")
-        return buf.getvalue()[128:]
+        data = buf.getvalue()
+        if len(data) >= 128 and data[84:88] == b"DXT1":
+            return data[128:]
+        return _encode_bc_fallback(image, kind)
     if kind == "BC3":
         buf = io.BytesIO()
         image.convert("RGBA").save(buf, format="DDS", pixel_format="DXT5")
-        return buf.getvalue()[128:]
+        data = buf.getvalue()
+        if len(data) >= 128 and data[84:88] == b"DXT5":
+            return data[128:]
+        return _encode_bc_fallback(image, kind)
     if kind == "BC5":
         buf = io.BytesIO()
         image.convert("RGB").save(buf, format="DDS", pixel_format="BC5")
-        return buf.getvalue()[148:]
+        data = buf.getvalue()
+        if len(data) >= 148 and data[84:88] == b"DX10":
+            return data[148:]
+        if len(data) >= 128 and data[84:88] in (b"ATI2", b"BC5U", b"BC5S"):
+            return data[128:]
+        return _encode_bc_fallback(image, kind)
     raise ValueError(kind)
 
 
